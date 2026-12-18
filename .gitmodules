@@ -1,0 +1,3 @@
+[submodule "vendor/pg_bulkload"]
+	path = vendor/pg_bulkload
+	url = https://github.com/kazu/pg_bulkload.git

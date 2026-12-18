@@ -1,0 +1,20 @@
+services:
+  package:
+    build:
+      context: ../..
+      dockerfile: docker/package/Dockerfile
+      target: package
+  smoke:
+    build:
+      context: ../..
+      dockerfile: docker/package/Dockerfile
+      target: smoke
+    environment:
+      POSTGRES_PASSWORD: ppbl-smoke
+    ulimits:
+      as: 4294967296
+    healthcheck:
+      test: [CMD-SHELL, 'PGPASSWORD=$$POSTGRES_PASSWORD psql -h 127.0.0.1 -X -U postgres -Atqc "SELECT count(*) = 2 FROM ppbl_package_smoke" | grep -qx t']
+      interval: 2s
+      timeout: 5s
+      retries: 45

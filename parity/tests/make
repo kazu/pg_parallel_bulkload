@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+mkdir -p results
+cp /parity-data/regression/results/*.out results/
+printf '1..10\n'
+exit "${PARITY_TEST_MAKE_EXIT:-99}"

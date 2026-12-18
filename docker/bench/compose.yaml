@@ -1,0 +1,43 @@
+name: ppbl-t1
+services:
+  db:
+    extends:
+      file: ../compose.yaml
+      service: db
+    image: ppbl-t1:${PROFILE:-0}
+    build:
+      context: ../..
+      dockerfile: ${BENCH_DOCKERFILE:-docker/bench/Dockerfile}
+      args:
+        BUILD_PROFILE: ${PROFILE:-0}
+    environment:
+      POSTGRES_PASSWORD: t1-local-only
+      POSTGRES_INITDB_ARGS: --data-checksums
+    command:
+      - postgres
+      - -c
+      - wal_level=${WAL_LEVEL:-minimal}
+      - -c
+      - max_wal_senders=0
+      - -c
+      - shared_buffers=64MB
+      - -c
+      - maintenance_work_mem=32MB
+      - -c
+      - autovacuum=off
+      - -c
+      - track_io_timing=on
+      - -c
+      - max_worker_processes=16
+      - -c
+      - max_parallel_workers=16
+    volumes:
+      - inputs:/bench-data
+      - ../../bench:/bench:ro
+    mem_limit: 1g
+    memswap_limit: 1g
+    cpus: ${BENCH_CPUS:-16}
+    cap_add: [PERFMON, SYS_PTRACE]
+volumes:
+  data:
+  inputs:

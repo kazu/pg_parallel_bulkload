@@ -1,0 +1,10 @@
+services:
+  db:
+    extends:
+      file: compose.yaml
+      service: db
+    network_mode: none
+volumes:
+  data:
+  inputs:
+  results:

@@ -1,0 +1,33 @@
+name: ppbl-t2
+services:
+  db:
+    extends:
+      file: ../bench/compose.yaml
+      service: db
+    image: ppbl-t2:debug
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args: {}
+    volumes:
+      - ../../parity:/parity:ro
+      - results:/parity-data
+    cpus: ${BENCH_CPUS:-16}
+    command:
+      - postgres
+      - -c
+      - wal_level=${WAL_LEVEL:-minimal}
+      - -c
+      - max_wal_senders=0
+      - -c
+      - shared_buffers=64MB
+      - -c
+      - maintenance_work_mem=32MB
+      - -c
+      - autovacuum=off
+      - -c
+      - restart_after_crash=off
+volumes:
+  data:
+  inputs:
+  results:

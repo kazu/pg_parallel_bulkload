@@ -1,0 +1,16 @@
+services:
+  before:
+    image: ppbl-input-path-double-decode:0
+    build:
+      context: ../../tmp/input-path-double-decode
+      dockerfile: input-path.Dockerfile
+  old:
+    image: ppbl-input-path-old:0
+    build:
+      context: ../../tmp/input-path-old
+      dockerfile: input-path.Dockerfile
+  new:
+    image: ppbl-input-path-new:0
+    build:
+      context: ../../tmp/input-path-new
+      dockerfile: input-path.Dockerfile

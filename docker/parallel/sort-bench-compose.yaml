@@ -1,0 +1,34 @@
+name: ppbl-sort-compare
+services:
+  db:
+    network_mode: none
+    image: ppbl-sort-compare:0
+    build:
+      context: ../..
+      dockerfile: docker/parallel/sort-bench.Dockerfile
+    environment:
+      POSTGRES_PASSWORD: sort-local-only
+      PGDATA: /var/lib/postgresql/18/docker
+    command: [postgres, -c, shared_buffers=64MB, -c, autovacuum=off, -c, jit=off]
+    volumes:
+      - sort-data:/var/lib/postgresql
+      - ../../parallel:/bench:ro
+    mem_limit: 2g
+    cpus: ${SORT_BENCH_CPUS:-1}
+    ulimits:
+      as: 4294967296
+    healthcheck:
+      test: [CMD-SHELL, "pg_isready -U postgres"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+  format:
+    network_mode: none
+    image: ppbl-t4-rust-builder:0
+    working_dir: /build
+    volumes:
+      - ../..:/build
+    command: [bash, -c, "ulimit -v 4194304; cargo fmt -p ppbl"]
+    profiles: [tools]
+volumes:
+  sort-data:

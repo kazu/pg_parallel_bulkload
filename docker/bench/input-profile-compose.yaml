@@ -1,0 +1,12 @@
+# Prepare the two source copies with input-profile.nu before building.
+services:
+  old:
+    image: ppbl-input-profile-old:0
+    build:
+      context: ../../tmp/input-profile-old
+      dockerfile: input-profile.Dockerfile
+  new:
+    image: ppbl-input-profile-new:0
+    build:
+      context: ../../tmp/input-profile-new
+      dockerfile: input-profile.Dockerfile

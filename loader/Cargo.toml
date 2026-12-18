@@ -1,0 +1,26 @@
+[package]
+name = "ppbl"
+version = "0.8.0"
+edition = "2021"
+license = "BSD-3-Clause"
+publish = false
+description = "PostgreSQL module $libdir/ppbl: the parallel loader on libpgbulkload"
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+default = ["pg18"]
+pg18 = ["pgrx/pg18"]
+# the test entry points of loader/tests/*.sql, in the same .so
+probe = []
+
+[dependencies]
+pgrx = "=0.19.3"
+ppbl-ring = { path = "../ring" }
+libc = "0.2"
+# sigsetjmp for pg::pgtry, as pgrx itself uses it
+cee-scape = "0.2"
+
+[build-dependencies]
+bindgen = "0.72"

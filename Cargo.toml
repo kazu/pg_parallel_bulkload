@@ -1,0 +1,8 @@
+[workspace]
+members = ["loader", "ring"]
+resolver = "2"
+
+# line tables in the release build, so perf's call graphs resolve the
+# inlined frames; the machine code is the same (kazu, 2026-10-20)
+[profile.release]
+debug = 1

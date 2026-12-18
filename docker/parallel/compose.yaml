@@ -1,0 +1,51 @@
+name: ppbl-t4
+services:
+  db:
+    extends:
+      file: ../compose.yaml
+      service: db
+    image: ${PPBL_GATE_IMAGE:-ppbl-t4:0}
+    build:
+      context: ../..
+      dockerfile: docker/parallel/Dockerfile
+      args: {}
+    environment:
+      POSTGRES_PASSWORD: t1-local-only
+      POSTGRES_INITDB_ARGS: --data-checksums
+    # the scripts (/bench, /parallel, /parity) are in the image, so the same
+    # compose file runs against a remote docker context
+    volumes:
+      - inputs:/bench-data
+      - results:/parallel-data
+      - results:/parity-data   # parity's crash scripts write here
+    cpus: ${BENCH_CPUS:-16}
+    cap_add: [PERFMON, SYS_PTRACE] # perf and strace inside
+    # the ring and the FILTER exchanges live in dynamic shared memory (/dev/shm);
+    # Docker's 64 MB default does not hold 16 workers x 4 slots x 1 MiB, and
+    # that memory plus 16 worker backends does not fit the bench's 1 GiB limit
+    shm_size: 2g
+    # the gate's limit; the benches lift it to half the host's memory
+    # (BENCH_MEM_LIMIT=38g: the page cache's dirty pages count against the
+    # limit, so writers stall under a small one)
+    mem_limit: ${BENCH_MEM_LIMIT:-4g}
+    memswap_limit: ${BENCH_MEM_LIMIT:-4g}
+    command:
+      - postgres
+      - -c
+      - wal_level=${WAL_LEVEL:-minimal}
+      - -c
+      - max_wal_senders=0
+      - -c
+      - shared_buffers=64MB
+      - -c
+      - maintenance_work_mem=${MAINTENANCE_WORK_MEM:-32MB}
+      - -c
+      - autovacuum=off
+      - -c
+      - restart_after_crash=off
+      - -c
+      - max_worker_processes=32
+volumes:
+  data:
+  inputs:
+  results:

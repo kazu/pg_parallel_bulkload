@@ -1,0 +1,15 @@
+#!/usr/bin/make -f
+
+PG_CONFIG = /usr/lib/postgresql/18/bin/pg_config
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	dh_auto_build -- PG_CONFIG=$(PG_CONFIG)
+
+override_dh_auto_install:
+	dh_auto_install --destdir=debian/tmp -- PG_CONFIG=$(PG_CONFIG)
+
+override_dh_shlibdeps:
+	dh_shlibdeps -l$(CURDIR)/debian/postgresql-18-pg-parallel-bulkload/usr/lib/postgresql/18/lib

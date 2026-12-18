@@ -1,0 +1,10 @@
+*
+!loader/
+!loader/**
+!ring/
+!ring/**
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!docker/
+!docker/rustup.sh

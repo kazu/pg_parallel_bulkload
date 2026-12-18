@@ -1,0 +1,39 @@
+[package]
+name = "ppbl-ring"
+version = "0.64.0"
+edition = "2021"
+license = "BSD-3-Clause"
+publish = false
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[[test]]
+name = "parity_integrity"
+harness = false
+
+[[bench]]
+name = "memkey"
+harness = false
+
+[[bench]]
+name = "runfile_append"
+harness = false
+
+[[bench]]
+name = "sort_index"
+harness = false
+
+[dependencies]
+libc = "0.2"
+# kill(pid, 0) without unsafe, for the recovery's lock file (recovery.rs)
+rustix = { version = "1", features = ["process"] }
+memchr = "2.7"
+seekzstdsep = { git = "https://github.com/kazu/seekzstdsep", tag = "v0.11.1" }
+anyhow = "1"
+# INPUT's glob of input files (frames::inputs::glob_inputs); the version
+# Cargo.lock has for bindgen's clang-sys
+glob = "0.3.4"
+
+[dev-dependencies]
+criterion = { version = "0.5.1", features = ["html_reports"] }

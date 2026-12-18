@@ -1,0 +1,7 @@
+services:
+  db:
+    image: ${TASK008_BENCH_IMAGE}
+    cpuset: "0-15"
+    # every step is a docker exec on this one container, so it needs no
+    # network (and no free address pool on the host running the bench)
+    network_mode: none

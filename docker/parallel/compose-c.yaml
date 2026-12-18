@@ -1,0 +1,51 @@
+# The C loader (fbec2f7) in the same container as docker/parallel/compose.yaml, to
+# run the two loaders side by side: parallel/run.sh, crash.sh, scale.sh and
+# the perf runs take it through PARITY_PROJECT=ppbl-t4c
+# PARITY_COMPOSE=docker/parallel/compose-c.yaml.  The image is built once from the C
+# checkout (`git checkout fbec2f7 -- loader` in a scratch tree, then
+# `docker compose -p ppbl-t4 -f docker/parallel/compose.yaml build db` and
+# `docker tag ppbl-t4:0 ppbl-t4:c`); `build: !reset null` keeps a later
+# compose build of the Rust image from moving the tag.  Start it with
+# `--no-build`.
+name: ppbl-t4c
+services:
+  db:
+    extends:
+      file: ../bench/compose.yaml
+      service: db
+    image: ppbl-t4:c
+    build: !reset null
+    volumes:
+      - ../../parallel:/parallel:ro
+      - ../../bench:/bench:ro
+      - ../../parity:/parity:ro
+      - inputs:/bench-data
+      - results:/parallel-data
+      - results:/parity-data   # parity's crash scripts write here
+    cpus: ${BENCH_CPUS:-16}
+    # the ring and the FILTER exchanges live in dynamic shared memory (/dev/shm);
+    # Docker's 64 MB default does not hold 16 workers x 4 slots x 1 MiB, and
+    # that memory plus 16 worker backends does not fit the bench's 1 GiB limit
+    shm_size: 2g
+    mem_limit: 4g
+    memswap_limit: 4g
+    command:
+      - postgres
+      - -c
+      - wal_level=${WAL_LEVEL:-minimal}
+      - -c
+      - max_wal_senders=0
+      - -c
+      - shared_buffers=64MB
+      - -c
+      - maintenance_work_mem=32MB
+      - -c
+      - autovacuum=off
+      - -c
+      - restart_after_crash=off
+      - -c
+      - max_worker_processes=32
+volumes:
+  data:
+  inputs:
+  results:
