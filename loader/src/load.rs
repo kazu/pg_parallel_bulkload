@@ -54,7 +54,6 @@ use ppbl_ring::csv::{Cursor, Format, SplitError};
 use ppbl_ring::frames::inputs::{input_file, InputError, InputReader, Inputs};
 use ppbl_ring::frames::{self, FrameError, FrameReader, RecordBytes};
 use ppbl_ring::sync::{each_segment, warn_then_unlink, Failed, Synced};
-use ppbl_ring::tempfiles::RunRemove;
 
 use crate::bl::{self, OnDuplicate};
 use crate::btbuild;
@@ -156,10 +155,6 @@ pub struct Options {
     /// RUN_DIR: the directory a load's run directory goes in; none: the
     /// temporary directory fd.c would use (`temp_tablespaces`)
     pub run_dir: Option<PathBuf>,
-    /// RUN_REMOVE: when the run directories are removed
-    pub run_remove: RunRemove,
-    /// RUN_COMPRESSION_LEVEL: the zstd level the runs are compressed at
-    pub run_compression_level: i32,
     /// WORKER_AFFINITY: pin worker i, then the leader, to the allowed CPUs round-robin
     pub affinity: bool,
     /// EXTENT_BLOCKS: the least heap pages a worker claims at a time (options.rs)
@@ -862,7 +857,7 @@ fn report_stages(
     let convert_ns = ns(&shared.walk_ns)
         .saturating_sub(ns(&shared.read_ns) + ns(&shared.decompress_ns) + copy_ns + wait_ns);
     pgrx::log!(
-        "ppbl load: {nworkers} workers, {} rows; frames {} (read {:.3} s, decompress {:.3} s), sample {:.3} s, placed {:.3} s, indexes {:.3} s (merge {:.3} s, join {:.3} s, reindex {:.3} s), total {:.3} s; input {:.3} s; busy: placed {:.2} cores, merge {:.2} cores, join {:.2} cores; runs {}..{}, jobs {} (max {:.3} s at index {} range {}, avg {:.3} s, runs read {:.3} s), window {} KiB, inputs {}..{}, pre-merge {:.3} s, {} MiB; heap extents {}, cover wait {:.3} s, pwrite {:.3} s, fsync {:.3} s, fsync wait {:.3} s, index flush {:.3} s, index flush wait {:.3} s; runs form {:.3} s, sort {:.3} s, run write {:.3} s, {} MiB of {} MiB; workers start +{:.3}..+{:.3} s, done -{:.3}..-{:.3} s; leader serve {:.3} s ({} requests), leader wait {:.3} s ({} times), leader cpu {:.3} s; workers convert {:.3} s, request copy {:.3} s, response wait {:.3} s ({} requests); throttled {:.3} s ({} periods)",
+        "ppbl load: {nworkers} workers, {} rows; frames {} (read {:.3} s, decompress {:.3} s), sample {:.3} s, placed {:.3} s, indexes {:.3} s (merge {:.3} s, join {:.3} s, reindex {:.3} s), total {:.3} s; input {:.3} s; busy: placed {:.2} cores, merge {:.2} cores, join {:.2} cores; runs {}..{}, jobs {} (max {:.3} s at index {} range {}, avg {:.3} s, runs read {:.3} s), window {} KiB, inputs {}..{}, pre-merge {:.3} s, {} MiB; heap extents {}, cover wait {:.3} s, pwrite {:.3} s, fsync {:.3} s, fsync wait {:.3} s, index flush {:.3} s, index flush wait {:.3} s; runs form {:.3} s, sort {:.3} s, run write {:.3} s (compress {:.3} s, pwrite {:.3} s), {} MiB of {} MiB; workers start +{:.3}..+{:.3} s, done -{:.3}..-{:.3} s; leader serve {:.3} s ({} requests), leader wait {:.3} s ({} times), leader cpu {:.3} s; workers convert {:.3} s, request copy {:.3} s, response wait {:.3} s ({} requests); throttled {:.3} s ({} periods)",
         out.rows,
         shared.frames_read.load(Ordering::Relaxed),
         shared.read_ns.load(Ordering::Relaxed) as f64 / 1e9,
@@ -901,6 +896,8 @@ fn report_stages(
         runs.spool_secs - runs.sort_secs - runs.run_write_secs,
         runs.sort_secs,
         runs.run_write_secs,
+        runs.compress_secs,
+        runs.write_secs,
         runs.bytes >> 20,
         runs.raw_bytes >> 20,
         start_first,
@@ -1280,8 +1277,6 @@ struct Backing {
     /// the single process's run directories, removed with it, whether it
     /// ends or fails (the pool removes its own once the workers are stopped)
     runs_dirs: Vec<runs::LocalDir>,
-    /// the pool's run directories, for RUN_REMOVE = MERGED
-    pool_dirs: Vec<PathBuf>,
 }
 
 impl Backing {
@@ -1294,7 +1289,6 @@ impl Backing {
             _local: Vec::new(),
             region,
             runs_dirs: Vec::new(),
-            pool_dirs: Vec::new(),
         }
     }
 
@@ -1307,7 +1301,6 @@ impl Backing {
             _local: words,
             region,
             runs_dirs: Vec::new(),
-            pool_dirs: Vec::new(),
         }
     }
 
@@ -1325,14 +1318,13 @@ impl Backing {
 
     /// A new directory for the load's runs of `kind`, removed with the load:
     /// by the pool once its workers are stopped, or with the single process's
-    /// backing (RUN_REMOVE = MERGED: before, `remove_runs`).
+    /// backing.
     fn runs_dir(&mut self, kind: &str, parent: Option<&Path>) -> PathBuf {
         match &mut self.pool {
             Some(pool) => {
                 let dir = runs::create_dir(kind, parent);
                 let removed = dir.clone();
                 pool.after_stop(move || runs::remove_pool_dir(&removed));
-                self.pool_dirs.push(dir.clone());
                 dir
             }
             None => {
@@ -1341,18 +1333,6 @@ impl Backing {
                 self.runs_dirs.push(dir);
                 path
             }
-        }
-    }
-
-    /// RUN_REMOVE = MERGED: the run directories removed now that the merge
-    /// is done; their removal at the load's end (or an ERROR's or a FATAL's)
-    /// then finds nothing.
-    fn remove_runs(&self) {
-        for dir in &self.pool_dirs {
-            runs::remove_pool_dir(dir);
-        }
-        for dir in &self.runs_dirs {
-            dir.remove();
         }
     }
 }
@@ -1761,7 +1741,6 @@ fn load(rel: &Rel, opts: &Options) -> LoadResult {
             opts.sort_buffer_bytes,
             &runs_dir,
             stat_indexes,
-            opts.run_compression_level,
         );
         area.shared_mut().run_frames = if opts.run_records == 0 {
             ppbl_ring::run::choose_run_frames(
@@ -1820,7 +1799,6 @@ fn load(rel: &Rel, opts: &Options) -> LoadResult {
             opts.sort_buffer_bytes,
             &toast_runs_dir,
             0,
-            opts.run_compression_level,
         );
     }
     let mut ad = Adoption {
@@ -1981,9 +1959,6 @@ fn load(rel: &Rel, opts: &Options) -> LoadResult {
                 t.close();
             }
             merged = Some((Mark::now(), merge::summary(area.merge_region())));
-            if opts.run_remove == RunRemove::Merged {
-                backing.remove_runs();
-            }
             reindex_secs = finish_builds(rel, toastrel.as_ref(), area);
             finish_duplicates(dups, &mut out);
         });
@@ -2177,8 +2152,8 @@ fn load(rel: &Rel, opts: &Options) -> LoadResult {
     };
     // the workers that loaded, of those registered
     let nworkers = ppbl_ring::pool::loading(nworkers, nprocesses);
-    // the run directories go once the pool is stopped (`Pool::after_stop`;
-    // RUN_REMOVE = MERGED: once the merge is done): build before detaching
+    // the run directories go once the pool is stopped (`Pool::after_stop`):
+    // build before detaching
     {
         let area = backing.area();
         let (synced, flushed) = merge_syncing(to_sync(), unlink_loadstatus, !buffered, |h| {
@@ -2230,9 +2205,6 @@ fn load(rel: &Rel, opts: &Options) -> LoadResult {
             pool.wait_done();
             combo_cids.detach();
             merged = Some((Mark::now(), merge::summary(area.merge_region())));
-            if opts.run_remove == RunRemove::Merged {
-                backing.remove_runs();
-            }
             reindex_secs = finish_builds(rel, toastrel.as_ref(), area);
             finish_duplicates(dups, &mut out);
         });

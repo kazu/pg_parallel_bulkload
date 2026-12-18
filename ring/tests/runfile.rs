@@ -1,13 +1,11 @@
 use std::fs::File;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::path::PathBuf;
 
 use ppbl_ring::exchange::maxalign;
 use ppbl_ring::merge_budget::RECORD_BYTES;
 use ppbl_ring::runfile::{
-    default_level, entry_bytes, entry_span, errno_of, largest_record, map_bytes, range_bounds,
-    split_records, EntrySpan, Recency, RunFileName, RunFileWriter, RunReader, BIT_MAP_RANGES,
+    entry_bytes, entry_span, errno_of, part_bytes, range_dir_name, ranges, EntrySpan,
+    RunCompressor, RunDecompressor, RunName,
 };
 
 /// An entry as a run file holds it: an image of `size` bytes whose t_info
@@ -99,914 +97,175 @@ fn path(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("ppbl-runfile-{}-{name}", std::process::id()))
 }
 
-/// A run's pieces: `handed` cut at `cuts` into every range, the empty ones
-/// too, each its entries.
-type Pieces<'h> = Vec<Vec<(&'h [u8], &'h [u8])>>;
-
-fn pieces<'h>(handed: &'h Handed, cuts: &[usize]) -> Pieces<'h> {
-    range_bounds(cuts, handed.len())
-        .map(|(start, end)| {
-            handed[start..end]
-                .iter()
-                .map(|(i, k)| (i.as_slice(), k.as_slice()))
-                .collect()
-        })
-        .collect()
-}
-
-/// A run's records of `cap` bytes at most, and how many each range is in,
-/// as the loader cuts them.
-fn records_of(pieces: &Pieces, cap: usize) -> (Vec<u32>, Vec<u32>) {
-    let mut records = Vec::new();
-    let mut split = |e: &Vec<(&[u8], &[u8])>| {
-        let lens = e.iter().map(|(i, k)| entry_bytes(i.len(), k));
-        split_records(lens, cap, &mut records)
-    };
-    let counts = pieces.iter().map(&mut split).collect();
-    (records, counts)
-}
-
-/// Append a run of `pieces` with `writer`, in records of `cap` bytes at
-/// most, marked `continues`: its bytes before compression.
-fn append_capped(
-    writer: &mut RunFileWriter,
-    pieces: &Pieces,
-    cap: usize,
-    continues: bool,
-) -> anyhow::Result<u64> {
-    let (records, counts) = records_of(pieces, cap);
-    let ranges = pieces.iter().map(|e| e.iter().copied());
-    writer.append_run(&records, &counts, continues, ranges)
-}
-
-/// Append a run of `pieces` with `writer` as the loader does: its bytes
-/// before compression.
-fn append(writer: &mut RunFileWriter, pieces: &Pieces) -> u64 {
-    append_capped(writer, pieces, RECORD_BYTES, false).unwrap()
-}
-
-/// A new run file at `path`, open to read too, as the loader opens one.
-fn file(path: &Path) -> File {
-    File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(path)
-        .unwrap()
-}
-
-/// The bound of a writer whose runs all fit its compression.
-const BOUND: usize = 4 << 20;
-
-/// A new writer of a run file at `path`, compressing records of `max_record`
-/// bytes at most, at zstd `level`.
-fn writer(path: &Path, max_record: usize, level: i32) -> RunFileWriter {
-    RunFileWriter::create(file(path), max_record, level, || Ok(())).unwrap()
-}
-
-/// The bound of a file whose first run is `first`, as the loader makes it:
-/// the records' cap, or the run's largest record when larger.
-fn bound_of(first: &Pieces) -> usize {
-    let (records, counts) = records_of(first, RECORD_BYTES);
-    RECORD_BYTES.max(largest_record(&records, &counts))
-}
-
-/// A run file at `path`, `runs` (each `handed` and its cuts) appended one
-/// after another at zstd `level`, finished, its bound `bound_of` the first,
-/// past which a later run's record goes on by append.
-fn write_runs(path: &Path, level: i32, runs: &[(&Handed, &[usize])]) {
-    let runs: Vec<Pieces> = runs.iter().map(|(h, c)| pieces(h, c)).collect();
-    let mut w = writer(path, bound_of(&runs[0]), level);
-    for run in &runs {
-        append(&mut w, run);
-    }
-    w.finish().unwrap();
-}
-
-/// What a run file holds of a run's range, read whole.
-fn read(reader: &mut RunReader, run: usize, range: usize) -> Vec<u8> {
-    let mut got = vec![0u8; reader.bytes(run, range) as usize];
-    reader.read(run, range, &mut got).unwrap();
-    got
-}
-
-/// What a run file holds of a run's range, read a record at a time: each
-/// record's bytes.
-fn read_records(reader: &mut RunReader, run: usize, range: usize) -> Vec<Vec<u8>> {
-    reader
-        .find_records(run, range)
-        .map(|frame| {
-            let mut got = vec![0u8; reader.record_bytes(frame)];
-            reader
-                .read_records(&mut (frame..frame + 1), &mut got)
-                .unwrap();
-            got
-        })
-        .collect()
-}
-
-#[test]
-fn a_run_file_name_reads_back() {
-    let name = RunFileName {
-        worker: 7,
-        index: 3,
-    };
-    assert_eq!(name.to_name(), "w7-i3");
-    assert_eq!(RunFileName::parse(&name.to_name()), Some(name));
-    assert_eq!(RunFileName::parse("w7"), None);
-    assert_eq!(RunFileName::parse("w7-i3-f2"), None);
-    assert_eq!(RunFileName::parse("w7-k12-b5"), None);
-}
-
-#[test]
-fn an_empty_range_writes_no_frame() {
-    let (_, handed) = entries(1000, false, 0);
-    let path = path("frames");
-    // 2 + 1 + 4 ranges holding entries, and a bit map a run
-    let cuts: [&[usize]; 3] = [&[0, 500, 1000], &[1000, 1000, 1000], &[250, 500, 750]];
-    let runs: Vec<(&Handed, &[usize])> = cuts.iter().map(|c| (&handed, *c)).collect();
-    write_runs(&path, default_level(), &runs);
-    let file = seekzstdsep::RecordReader::open_with(
-        path.clone(),
-        Box::new(seekzstdsep::find::by_le32_prefix),
-    )
-    .unwrap();
-    std::fs::remove_file(&path).unwrap();
-    assert_eq!(file.frame_count(), 3 + 2 + 1 + 4);
-}
-
-#[test]
-fn range_bounds_are_every_range_the_cuts_make() {
-    let r: Vec<_> = range_bounds(&[2, 2, 5], 8).collect();
-    assert_eq!(r, vec![(0, 2), (2, 2), (2, 5), (5, 8)]);
-    let r: Vec<_> = range_bounds(&[0, 8], 8).collect();
-    assert_eq!(r, vec![(0, 0), (0, 8), (8, 8)]);
-    assert_eq!(range_bounds(&[], 3).collect::<Vec<_>>(), vec![(0, 3)]);
+/// Write the entries to a run file with `writer`; its bytes before
+/// compression, and its largest entry's.
+fn write(writer: &mut RunCompressor, name: &str, handed: &Handed) -> (PathBuf, u64, u64) {
+    let path = path(name);
+    let entries = handed.iter().map(|(i, k)| (i.as_slice(), k.as_slice()));
+    let (bytes, largest) = writer
+        .compress_run(File::create(&path).unwrap(), entries)
+        .unwrap();
+    (path, bytes, largest)
 }
 
 #[test]
 fn an_entrys_bytes_are_those_a_run_writes_of_it() {
-    let (written, handed) = entries(200, true, 0);
-    let path = path("bytes");
-    let run = pieces(&handed, &[]);
-    let mut w = writer(&path, BOUND, default_level());
-    let raw = append(&mut w, &run);
-    w.finish().unwrap();
-    std::fs::remove_file(&path).unwrap();
-    assert_eq!(raw, written.concat().len() as u64);
-    for ((image, keys), w) in handed.iter().zip(&written) {
-        assert_eq!(entry_bytes(image.len(), keys), w.len());
+    for keyed in [false, true] {
+        let (_, handed) = entries(300, keyed, 70_000);
+        let (path, written, largest) = write(&mut RunCompressor::default(), "entry-bytes", &handed);
+        let counted: usize = handed.iter().map(|(i, k)| entry_bytes(i.len(), k)).sum();
+        assert_eq!(counted as u64, written, "keyed: {keyed}");
+        let most = handed.iter().map(|(i, k)| entry_bytes(i.len(), k)).max();
+        assert_eq!(most, Some(largest as usize), "keyed: {keyed}");
+        std::fs::remove_file(path).unwrap();
     }
 }
 
-/// Runs of `count` entries cut into 4 ranges three ways (the middle one
-/// with an empty range, the last with only one range holding entries),
-/// read back by run and range.
-fn runs_read_back(name: &str, count: usize, keyed: bool, big: usize) {
+#[test]
+fn an_input_is_read_in_parts_of_a_record_its_largest_entry_at_least() {
+    let record = RECORD_BYTES as u64;
+    assert_eq!(part_bytes(10 * record, 100), RECORD_BYTES);
+    assert_eq!(part_bytes(1000, 100), 1000);
+    assert_eq!(part_bytes(1001, 100), 1008);
+    assert_eq!(part_bytes(10 * record, 70_001), 70_008);
+    assert_eq!(part_bytes(70_001, 70_001), 70_008);
+}
+
+/// Write the entries to a run file, read it back whole, each with the
+/// context and buffers given (made once, as a process makes them).
+fn round_trip(
+    writer: &mut RunCompressor,
+    reader: &mut RunDecompressor,
+    name: &str,
+    count: usize,
+    keyed: bool,
+    big: usize,
+) {
     let (written, handed) = entries(count, keyed, big);
-    let q = count / 4;
-    let cuts: [&[usize]; 3] = [&[q, 2 * q, 3 * q], &[q, q, 3 * q], &[0, 0, count]];
-    let path = path(name);
-    let runs: Vec<(&Handed, &[usize])> = cuts.iter().map(|c| (&handed, *c)).collect();
-    write_runs(&path, default_level(), &runs);
-    let expected: Vec<(&[Vec<u8>], &[usize])> = cuts.iter().map(|c| (&written[..], *c)).collect();
-    read_back(&path, &expected);
+    let raw: Vec<u8> = written.concat();
+    let (path, bytes, _) = write(writer, name, &handed);
+    assert_eq!(bytes, raw.len() as u64);
+    // `read_run` refuses a file holding more or less than this
+    let mut got = vec![0u8; raw.len()];
+    reader.read_run(&path, &mut got).unwrap();
     std::fs::remove_file(&path).unwrap();
+    assert!(got == raw, "{name}: the entries read back differ");
+}
+
+fn round_trip_alone(name: &str, count: usize, keyed: bool, big: usize) {
+    let (mut writer, mut reader) = (RunCompressor::default(), RunDecompressor::default());
+    round_trip(&mut writer, &mut reader, name, count, keyed, big);
 }
 
 #[test]
-fn runs_with_keys_read_back_by_run_and_range() {
-    runs_read_back("keyed", 5000, true, 0);
+fn a_run_with_keys_reads_back_whole() {
+    round_trip_alone("keyed", 5000, true, 0);
 }
 
 #[test]
-fn runs_without_keys_read_back_by_run_and_range() {
-    runs_read_back("plain", 5000, false, 0);
+fn a_run_without_keys_reads_back_whole() {
+    round_trip_alone("bare", 5000, false, 0);
 }
 
 #[test]
-fn entries_wider_than_the_chunk_read_back() {
-    runs_read_back("wide", 300, true, (1 << 20) + 3);
+fn entries_wider_than_the_chunk_read_back_whole() {
+    // keys of 1.5 MiB every 97th entry: an entry wider than the 1 MiB the
+    // entries are gathered in for a compression call
+    round_trip_alone("wide", 400, true, 3 << 19);
 }
 
 #[test]
-fn a_run_of_several_chunks_reads_back() {
-    runs_read_back("long", 100_000, true, 0);
+fn a_run_of_several_chunks_reads_back_whole() {
+    // about 3 MiB: several calls before the stream ends
+    round_trip_alone("chunks", 100_000, true, 0);
 }
 
 #[test]
-fn a_range_past_the_files_ranges_has_no_bytes() {
-    let (_, handed) = entries(10, false, 0);
-    let path = path("past");
-    write_runs(&path, default_level(), &[(&handed, &[5])]);
-    let reader = RunReader::open(&path).unwrap();
-    std::fs::remove_file(&path).unwrap();
-    assert_eq!(reader.bytes(0, 2), 0);
+fn a_small_run_reads_back_whole() {
+    round_trip_alone("small", 10, false, 0);
 }
 
 #[test]
-fn a_writer_dropped_unfinished_leaves_its_runs_readable() {
-    let (written, handed) = entries(1000, true, 0);
-    let path = path("dropped");
-    let run = pieces(&handed, &[]);
-    let mut w = writer(&path, BOUND, default_level());
-    append(&mut w, &run);
-    drop(w);
-    let mut reader = RunReader::open(&path).unwrap();
-    assert!(read(&mut reader, 0, 0) == written.concat());
-    std::fs::remove_file(&path).unwrap();
-}
-
-#[test]
-fn a_range_is_cut_between_its_entries_into_records_of_the_cap() {
-    let mut out = vec![7];
-    // 3 + 3 fit 8, 4 does not join them; 9 is past it, alone; then 2 + 2 + 2
-    let lens = [3, 3, 4, 9, 2, 2, 2];
-    assert_eq!(split_records(lens.into_iter(), 8, &mut out), 4);
-    assert_eq!(out, [7, 6, 4, 9, 6]);
-    assert_eq!(split_records(std::iter::empty(), 8, &mut out), 0);
-    assert_eq!(out.len(), 5);
-    // a range past zeekstd's 1 GiB frame, once refused, is records of the cap
-    let (entry, count) = (8192, (1 << 30) / 8192 + 1);
-    let mut big = Vec::new();
-    let n = split_records(std::iter::repeat_n(entry, count), RECORD_BYTES, &mut big);
-    assert_eq!(n as usize, big.len());
-    assert!(big.iter().all(|&r| r as usize <= RECORD_BYTES));
-    let total: u64 = big.iter().map(|&r| u64::from(r)).sum();
-    assert_eq!(total, (entry * count) as u64);
-}
-
-#[test]
-fn a_range_past_the_cap_reads_back_whole_and_by_record() {
-    const CAP: usize = 1000;
-    let (written, handed) = entries(2000, true, 0);
-    let path = path("records");
-    let cuts: &[usize] = &[500, 500, 1900];
-    let mut w = writer(&path, BOUND, default_level());
-    append_capped(&mut w, &pieces(&handed, cuts), CAP, false).unwrap();
-    w.finish().unwrap();
-    read_back(&path, &[(&written[..], cuts)]);
-    let mut reader = RunReader::open(&path).unwrap();
-    std::fs::remove_file(&path).unwrap();
-    for (range, (start, end)) in range_bounds(cuts, written.len()).enumerate() {
-        // each record whole entries in their order, at most the cap
-        let mut at = start;
-        for record in read_records(&mut reader, 0, range) {
-            assert!(record.len() <= CAP, "{range}: {}", record.len());
-            let first = at;
-            while written[first..at].concat().len() < record.len() {
-                at += 1;
-            }
-            assert!(record == written[first..at].concat(), "{range} at {first}");
-        }
-        assert_eq!(at, end, "{range}");
-    }
-    assert!(reader.find_records(0, 3).len() > 1);
-    assert!(reader.find_records(0, 1).is_empty());
-}
-
-/// A merge's file at `path` of the entries `handed`, in records of `cap`
-/// bytes at most, finished: the entries' bytes.
-fn write_records(path: &Path, handed: &[(Vec<u8>, Vec<u8>)], cap: usize) -> u64 {
-    let mut w = writer(path, BOUND, default_level());
-    let entries = handed.iter().map(|(i, k)| (i.as_slice(), k.as_slice()));
-    let bytes = w.append_records(entries, cap).unwrap();
-    w.finish().unwrap();
-    bytes
-}
-
-#[test]
-fn a_merges_records_read_back_as_one_run_of_its_range() {
-    const CAP: usize = 1000;
-    // every 97th entry's keys 3,000 bytes: a record of its own
-    let (written, handed) = entries(2000, true, 3000);
-    let merged = path("merged");
-    let bytes = write_records(&merged, &handed, CAP);
-    let mut reader = RunReader::open_records(&merged, 9).unwrap();
-    std::fs::remove_file(&merged).unwrap();
-    assert_eq!(bytes, written.concat().len() as u64);
-    assert_eq!((reader.runs(), reader.continues(0)), (1, false));
-    assert_eq!(read(&mut reader, 0, 9), written.concat());
-    let mut at = 0;
-    for record in read_records(&mut reader, 0, 9) {
-        // whole entries in their order, at most the cap or one larger
-        let first = at;
-        while written[first..at].concat().len() < record.len() {
-            at += 1;
-        }
-        assert!(record == written[first..at].concat(), "at {first}");
-        assert!(record.len() <= CAP || at == first + 1, "at {first}");
-    }
-    assert_eq!(at, written.len());
-    assert!(reader.find_records(0, 8).is_empty());
-    // one record
-    let one = path("merged-one");
-    write_records(&one, &handed[1..4], CAP);
-    let mut reader = RunReader::open_records(&one, 0).unwrap();
-    std::fs::remove_file(&one).unwrap();
-    assert_eq!(reader.find_records(0, 0), 0..1);
-    assert_eq!(read(&mut reader, 0, 0), written[1..4].concat());
-}
-
-/// A range read into a room as large as its largest record (one past the
-/// cap) takes at each read, one arming, the records that follow as long as
-/// they fit, the range's last one too: fewer reads than records.
-#[test]
-fn a_room_reads_the_records_that_fit_at_once() {
-    const CAP: usize = 1000;
-    // every 97th entry's keys 3,000 bytes: a record of its own
-    let (written, handed) = entries(2000, true, 3000);
-    let path = path("room");
-    write_records(&path, &handed, CAP);
-    let mut reader = RunReader::open_records(&path, 0).unwrap();
-    std::fs::remove_file(&path).unwrap();
-    let mut frames = reader.find_records(0, 0);
-    let records = frames.len();
-    let largest = frames.clone().map(|f| reader.record_bytes(f)).max();
-    let mut room = vec![0u8; largest.unwrap()];
-    let (mut got, mut reads, mut short) = (Vec::new(), 0, Vec::new());
-    while !frames.is_empty() {
-        let len = reader.read_records(&mut frames, &mut room).unwrap();
-        got.extend_from_slice(&room[..len]);
-        reads += 1;
-        // the next record did not fit
-        if !frames.is_empty() && len + reader.record_bytes(frames.start) <= room.len() {
-            short.push(frames.start);
-        }
-    }
-    assert!(reads < records, "{reads} reads of {records} records");
-    assert!(
-        short.is_empty(),
-        "stopped before records that fit: {short:?}"
-    );
-    assert!(got == written.concat(), "every record, the last one too");
-}
-
-#[test]
-fn a_ranges_and_a_merges_records_are_cut_alike_at_the_cap() {
-    // an entry past the cap a record of its own; two making the cap exactly
-    // one record, a byte past it two
-    let lens = [72, 32, 32];
-    let handed: Handed = lens.iter().map(|&s| (entry(s, None), Vec::new())).collect();
-    for (cap, want) in [(64, vec![72, 64]), (63, vec![72, 32, 32])] {
-        let mut out = Vec::new();
-        split_records(lens.into_iter(), cap, &mut out);
-        assert_eq!(out, want, "cap {cap}");
-        let path = path("cut");
-        write_records(&path, &handed, cap);
-        let mut reader = RunReader::open_records(&path, 0).unwrap();
-        std::fs::remove_file(&path).unwrap();
-        let got: Vec<u32> = read_records(&mut reader, 0, 0)
-            .iter()
-            .map(|r| r.len() as u32)
-            .collect();
-        assert_eq!(got, want, "cap {cap}");
+fn one_context_serves_run_after_run() {
+    let (mut writer, mut reader) = (RunCompressor::default(), RunDecompressor::default());
+    for (n, (count, keyed)) in [(5000, true), (10, false), (100_000, true), (1, false)]
+        .into_iter()
+        .enumerate()
+    {
+        round_trip(
+            &mut writer,
+            &mut reader,
+            &format!("reused-{n}"),
+            count,
+            keyed,
+            0,
+        );
     }
 }
 
 #[test]
-fn a_merges_next_record_is_filled_while_the_thread_compresses_the_one_before() {
-    // grown, as the thread takes the first record, waits for the merge to
-    // fill the second past its first entry, which it does not when the
-    // merge waits for the first to be compressed
-    let (filling, filled) = std::sync::mpsc::channel();
-    let overlapped = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let told = Arc::clone(&overlapped);
-    let mut first = true;
-    let grown = move || {
-        if std::mem::take(&mut first) {
-            let waited = filled.recv_timeout(std::time::Duration::from_secs(10));
-            told.store(waited.is_ok(), Ordering::Relaxed);
-        }
-        Ok(())
-    };
-    let path = path("overlap");
-    let mut w = RunFileWriter::create(file(&path), BOUND, default_level(), grown).unwrap();
-    // records of two entries at a cap of 64
-    let handed: Handed = (0..4).map(|_| (entry(32, None), Vec::new())).collect();
-    let entries = handed.iter().enumerate().map(|(i, (image, keys))| {
-        if i == 3 {
-            filling.send(()).unwrap();
-        }
-        (image.as_slice(), keys.as_slice())
-    });
-    w.append_records(entries, 64).unwrap();
-    w.finish().unwrap();
-    std::fs::remove_file(&path).unwrap();
-    assert!(overlapped.load(Ordering::Relaxed));
-}
-
-#[test]
-fn a_merges_records_after_the_first_go_to_the_thread_a_buffer_at_a_time() {
-    let path = path("records-buffered");
-    let (mut w, calls) = grown_writer(&path, 0);
-    // 2,000 records of two entries at a cap of 64, 128 KB in all
-    let handed: Handed = (0..4000).map(|_| (entry(32, None), Vec::new())).collect();
-    let entries = handed.iter().map(|(i, k)| (i.as_slice(), k.as_slice()));
-    w.append_records(entries, 64).unwrap();
-    w.finish().unwrap();
-    let mut reader = RunReader::open_records(&path, 0).unwrap();
-    std::fs::remove_file(&path).unwrap();
-    let records = read_records(&mut reader, 0, 0);
-    assert_eq!(records.len(), 2000);
-    let two = [entry(32, None), entry(32, None)].concat();
-    assert!(records.iter().all(|r| *r == two));
-    // the first record, the rest in one buffer, and the end
-    assert_eq!(calls.load(Ordering::Relaxed), 3);
-}
-
-#[test]
-fn a_runs_mark_reads_back() {
-    let (_, handed) = entries(100, false, 0);
-    let path = path("mark");
-    let run = pieces(&handed, &[50]);
-    let mut w = writer(&path, BOUND, default_level());
-    let marks = [false, true, true, false];
-    for continues in marks {
-        // its ranges in several records each, listed in its head with the mark
-        append_capped(&mut w, &run, 500, continues).unwrap();
-    }
-    w.finish().unwrap();
-    let reader = RunReader::open(&path).unwrap();
-    std::fs::remove_file(&path).unwrap();
-    assert_eq!(reader.runs(), marks.len());
-    for (run, &mark) in marks.iter().enumerate() {
-        assert_eq!(reader.continues(run), mark, "{run}");
-    }
-}
-
-#[test]
-fn a_head_listing_a_range_in_no_records_is_not_a_run_file() {
-    let path = path("head-count");
-    // a head alone: its length, no mark, one range listed, range 0 in 0 records, no bit map
-    let mut head = 13u32.to_le_bytes().to_vec();
-    head.push(0);
-    head.extend(1u32.to_le_bytes());
-    head.extend(0u64.to_le_bytes());
-    let out = File::create(&path).unwrap();
-    let by_length = seekzstdsep::find::by_le32_prefix;
-    seekzstdsep::convert_records_to_seekable_zst_reader_with_opts(
-        &head[..],
-        out,
-        1 << 20,
-        true,
-        by_length,
-        Some(1),
-        None,
-    )
-    .unwrap();
-    let opened = RunReader::open(&path);
-    std::fs::remove_file(&path).unwrap();
-    let error = opened.err().expect("a head of 0 records opens");
-    assert!(error.to_string().starts_with("not a run file"), "{error}");
-}
-
-#[test]
-fn the_index_used_the_longest_ago_is_closed_first() {
-    let mut used = Recency::default();
-    for index in [3, 1, 4, 1, 5] {
-        used.touch(index);
-    }
-    // 3 was used first, then 4, then 1 (again), then 5; 4 is no longer open
-    let open = [false, true, false, true, false, true];
-    assert_eq!(used.take_oldest(|i| open[i]), Some(3));
-    assert_eq!(used.take_oldest(|i| open[i]), Some(1));
-    assert_eq!(used.take_oldest(|i| open[i]), Some(5));
-    assert_eq!(used.take_oldest(|i| open[i]), None);
-}
-
-#[test]
-fn a_record_of_the_bound_past_a_read_is_compressed_and_reads_back() {
-    // a bit map of 300,000 ranges is 37,500 bytes, past seekzstdsep's 32 KiB
-    // reads: a writer of that bound compresses it.  Every 60th range holds
-    // an entry: their 5,000 spans would be 40,008 bytes
-    const RANGES: usize = 300_000;
-    let (written, handed) = entries(RANGES / 60, false, 0);
-    let cuts: Vec<usize> = (1..RANGES).map(|range| range.div_ceil(60)).collect();
-    let run = pieces(&handed, &cuts);
-    let (records, counts) = records_of(&run, RECORD_BYTES);
-    let path = path("record-of-the-bound");
-    // the head (its bit map) exactly the bound: compressed, not appended
-    let head = largest_record(&records, &counts);
-    assert_eq!(head, 1 + 4 + map_bytes(RANGES));
-    let mut w = writer(&path, head, default_level());
-    let ranges = run.iter().map(|e| e.iter().copied());
-    w.append_run(&records, &counts, false, ranges).unwrap();
-    w.finish().unwrap();
-    let mut reader = RunReader::open(&path).unwrap();
-    assert_eq!(reader.runs(), 1);
-    assert_eq!(reader.bytes(0, RANGES - 1), 0);
-    let last = written.last().unwrap();
-    let mut got = vec![0; last.len()];
-    reader.read(0, RANGES - 60, &mut got).unwrap();
-    std::fs::remove_file(&path).unwrap();
-    assert_eq!(&got, last);
-}
-
-#[test]
-fn a_later_range_past_a_buffer_reads_back() {
-    // the last run's one range holds every entry, more than a buffer's MiB:
-    // records of the cap, which the compression takes
-    runs_read_back("past-a-buffer", 1 << 16, false, 0);
-}
-
-/// The run file at `path` read back by run and range, whole and a record at
-/// a time: each run's entries (as a run file holds them) and its cuts.
-fn read_back(path: &Path, runs: &[(&[Vec<u8>], &[usize])]) {
-    let mut reader = RunReader::open(path).unwrap();
-    assert_eq!(reader.runs(), runs.len());
-    for (run, (written, cuts)) in runs.iter().enumerate() {
-        for (range, (start, end)) in range_bounds(cuts, written.len()).enumerate() {
-            let want = written[start..end].concat();
-            assert_eq!(reader.bytes(run, range), want.len() as u64, "{run} {range}");
-            assert!(
-                read(&mut reader, run, range) == want,
-                "run {run} range {range} differs"
-            );
-            assert!(
-                read_records(&mut reader, run, range).concat() == want,
-                "run {run} range {range} differs by record"
-            );
-        }
-    }
-}
-
-/// Two runs whose range r holds `held[r]` entries, written in records of
-/// `cap` bytes at most and read back: their heads mark the ranges holding
-/// entries in `map` bytes, by their spans when `spans`, and each range's
-/// records follow the run's head and those of the ranges below it (none past
-/// the ranges).
-fn marked_runs_read_back(name: &str, held: &[usize], cap: usize, spans: bool, map: usize) {
-    let mut cuts: Vec<usize> = held
-        .iter()
-        .scan(0, |at, &n| {
-            *at += n;
-            Some(*at)
-        })
-        .collect();
-    let (written, handed) = entries(cuts.pop().unwrap(), false, 0);
-    let appended = pieces(&handed, &cuts);
-    let (_, counts) = records_of(&appended, cap);
-    let path = path(name);
-    let mut w = writer(&path, BOUND, default_level());
-    for _ in 0..2 {
-        append_capped(&mut w, &appended, cap, false).unwrap();
-    }
-    w.finish().unwrap();
-    let reader = RunReader::open(&path).unwrap();
-    // the mark, the ranges in several records with how many, then the
-    // ranges holding entries
-    let split = counts.iter().filter(|&&n| n > 1).count();
-    assert_eq!(reader.record_bytes(0), 1 + 4 + 8 * split + map);
-    // the mark's bit 1 set when by their spans
-    let by_length = Box::new(seekzstdsep::find::by_le32_prefix);
-    let mut file = seekzstdsep::RecordReader::open_with(path.clone(), by_length).unwrap();
-    let head = file.records_from(0).next().unwrap().unwrap().to_vec();
-    assert_eq!(head[4] & 2 != 0, spans);
-    if spans {
-        // the last pair the range past the last span and the ranges holding
-        // entries, the ranges not written
-        let end = held.iter().rposition(|&n| n > 0).map_or(0, |r| r + 1) as u64;
-        let holding = held.iter().filter(|&&n| n > 0).count() as u64;
-        let last = ((holding << 32) | end).to_le_bytes();
-        assert_eq!(head[head.len() - 8..], last);
-    }
-    let mut frame = 0;
-    for run in 0..2 {
-        // the run's head
-        frame += 1;
-        for (range, &n) in counts.iter().enumerate() {
-            let records = frame..frame + n as usize;
-            assert_eq!(reader.find_records(run, range), records, "{run} {range}");
-            frame = records.end;
-        }
-        assert!(reader.find_records(run, held.len()).is_empty());
-    }
-    read_back(&path, &[(&written[..], &cuts[..]); 2]);
-    std::fs::remove_file(&path).unwrap();
-}
-
-/// `ranges` ranges, range r holding 1 + r % 3 entries when `holds(r)`.
-fn held(ranges: usize, holds: impl Fn(usize) -> bool) -> Vec<usize> {
-    (0..ranges)
-        .map(|r| if holds(r) { 1 + r % 3 } else { 0 })
-        .collect()
-}
-
-#[test]
-fn a_runs_ranges_up_to_the_bit_maps_are_marked_a_bit_each() {
-    let ranges = BIT_MAP_RANGES;
-    // all holding entries: a bit each, however small their one span
-    let bits = map_bytes(ranges);
-    let all = held(ranges, |_| true);
-    marked_runs_read_back("bits-at", &all, RECORD_BYTES, false, bits);
-}
-
-#[test]
-fn a_runs_ranges_past_the_bit_maps_are_marked_by_their_spans_unless_larger() {
-    let ranges = BIT_MAP_RANGES + 1;
-    let bits = map_bytes(ranges);
-    // all holding entries: their one span and its end, 16 bytes, when not
-    // larger than the bits
-    let all = held(ranges, |_| true);
-    marked_runs_read_back("spans-past", &all, RECORD_BYTES, 16 <= bits, bits.min(16));
-    // every other range: a span each and the last one's end, more than the
-    // bits
-    let alternate = held(ranges, |r| r % 2 == 0);
-    marked_runs_read_back("bits-past", &alternate, RECORD_BYTES, false, bits);
-}
-
-#[test]
-fn a_runs_ranges_past_the_bit_maps_are_marked_by_their_spans_as_large_as_the_bits() {
-    // a multiple of 64 ranges past the bit maps': a span in each 64 ranges
-    // but the last and the last one's end, a pair each 64 ranges, are as
-    // large as the bits
-    let ranges = 64 * (BIT_MAP_RANGES / 64 + 2);
-    let even = held(ranges, |r| r % 64 < 4 && r < ranges - 64);
-    marked_runs_read_back("spans-even", &even, RECORD_BYTES, true, map_bytes(ranges));
-}
-
-/// `ranges` ranges, or more to be past the bit maps'.
-fn past_the_bit_maps(ranges: usize) -> usize {
-    ranges.max(BIT_MAP_RANGES + 1)
-}
-
-#[test]
-fn a_run_of_ranges_all_holding_entries_is_marked_by_one_span() {
-    let ranges = past_the_bit_maps(1000);
-    marked_runs_read_back("one-span", &held(ranges, |_| true), RECORD_BYTES, true, 16);
-}
-
-/// 1,024 ranges or more (past the bit maps') holding entries in 4 spans,
-/// with ranges holding none before the first, between them and after the
-/// last.
-fn four_spans() -> Vec<usize> {
-    let spans = [10..100, 300..310, 500..900, 1000..1010];
-    let ranges = past_the_bit_maps(1024);
-    held(ranges, |r| spans.iter().any(|s| s.contains(&r)))
-}
-
-#[test]
-fn a_runs_ranges_marked_by_their_spans_find_their_records() {
-    // 4 spans and the last one's end are 40 bytes, fewer than the bits
-    marked_runs_read_back("spans", &four_spans(), RECORD_BYTES, true, 40);
-}
-
-#[test]
-fn a_runs_ranges_marked_by_their_spans_in_several_records_find_them() {
-    // a record an entry: the ranges of 2 or 3 entries listed in the head
-    marked_runs_read_back("spans-split", &four_spans(), 1, true, 40);
-}
-
-/// Entries with keys whose every 97th entry is past the records' cap.
-fn wide_entries(count: usize) -> (Vec<Vec<u8>>, Handed) {
-    entries(count, true, RECORD_BYTES + 3)
-}
-
-#[test]
-fn runs_after_the_switch_to_the_append_read_back() {
-    // a small first run, whose bound is the cap; then a run of entries past
-    // it: its records go on by the append, and the later runs' with them
-    let (small_written, small) = entries(40, true, 0);
-    let (wide_written, wide) = wide_entries(200);
-    let (big_written, big) = entries(4000, false, 0);
-    let path = path("after-the-switch");
-    let small_cuts: &[usize] = &[10, 20, 30];
-    let wide_cuts: &[usize] = &[50, 100, 150];
-    let one_range: &[usize] = &[0, 0, 4000];
-    write_runs(
-        &path,
-        default_level(),
-        &[
-            (&small, small_cuts),
-            (&wide, wide_cuts),
-            (&big, one_range),
-            (&small, small_cuts),
-        ],
-    );
-    read_back(
-        &path,
-        &[
-            (&small_written[..], small_cuts),
-            (&wide_written[..], wide_cuts),
-            (&big_written[..], one_range),
-            (&small_written[..], small_cuts),
-        ],
-    );
-    std::fs::remove_file(&path).unwrap();
-}
-
-#[test]
-fn a_writer_dropped_after_the_switch_leaves_its_runs_to_read_back() {
-    let (small_written, small) = entries(40, true, 0);
-    let (wide_written, wide) = wide_entries(200);
-    let path = path("dropped-after-the-switch");
-    let small_cuts: &[usize] = &[10, 20, 30];
-    let wide_cuts: &[usize] = &[50, 100, 150];
-    let first = pieces(&small, small_cuts);
-    let mut w = writer(&path, bound_of(&first), default_level());
-    append(&mut w, &first);
-    append(&mut w, &pieces(&wide, wide_cuts));
-    // unfinished, as an ERROR's unwinding drops it: its thread ends the file
-    drop(w);
-    read_back(
-        &path,
-        &[
-            (&small_written[..], small_cuts),
-            (&wide_written[..], wide_cuts),
-        ],
-    );
-    std::fs::remove_file(&path).unwrap();
-}
-
-/// A run file at `path` written through a `grown` that counts its calls
-/// and refuses the `refuse`th.
-fn grown_writer(path: &Path, refuse: usize) -> (RunFileWriter, Arc<AtomicUsize>) {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let counted = Arc::clone(&calls);
-    let grown = move || match counted.fetch_add(1, Ordering::Relaxed) + 1 {
-        n if n == refuse => Err(std::io::Error::other("past the limit")),
-        _ => Ok(()),
-    };
-    let w = RunFileWriter::create(file(path), BOUND, default_level(), grown).unwrap();
-    (w, calls)
-}
-
-#[test]
-fn grown_is_told_of_each_buffer_and_the_end() {
-    let (_, handed) = entries(20, false, 0);
-    let path = path("grown");
-    let run = pieces(&handed, &[10]);
-    let (mut w, calls) = grown_writer(&path, 0);
-    // each run in one buffer
-    append(&mut w, &run);
-    append(&mut w, &run);
-    w.finish().unwrap();
-    std::fs::remove_file(&path).unwrap();
-    assert_eq!(calls.load(Ordering::Relaxed), 3);
-}
-
-#[test]
-fn a_refusal_of_grown_stops_the_file() {
-    let (_, handed) = entries(20, false, 0);
-    let path = path("grown-refused");
-    let run = pieces(&handed, &[10]);
-    let (mut w, calls) = grown_writer(&path, 1);
-    let err = append_err(&mut w, &run);
-    drop(w);
-    std::fs::remove_file(&path).unwrap();
-    assert!(format!("{err:#}").contains("past the limit"), "{err:#}");
-    // told once more of what reached the file, though the writing failed
-    assert_eq!(calls.load(Ordering::Relaxed), 2);
-}
-
-/// A writer into `out` whose `grown` counts its calls, panicking at the
-/// `panic_at`th (0: never).
-fn counting_writer(out: File, panic_at: usize) -> (RunFileWriter, Arc<AtomicUsize>) {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let counted = Arc::clone(&calls);
-    let grown = move || {
-        let n = counted.fetch_add(1, Ordering::Relaxed) + 1;
-        assert_ne!(n, panic_at, "grown panics");
-        Ok(())
-    };
-    let w = RunFileWriter::create(out, BOUND, default_level(), grown).unwrap();
-    (w, calls)
-}
-
-/// Append `run` to `w`, its error.
-fn append_err(w: &mut RunFileWriter, run: &Pieces) -> anyhow::Error {
-    append_capped(w, run, RECORD_BYTES, false).unwrap_err()
-}
-
-#[test]
-fn a_failed_write_is_the_error_and_grown_is_told_of_what_reached_the_file() {
-    let (_, handed) = entries(20, false, 0);
-    let run = pieces(&handed, &[10]);
-    let full = File::options()
-        .read(true)
-        .write(true)
-        .open("/dev/full")
+fn a_run_read_a_block_at_a_time_reads_back_as_whole() {
+    // about 3.6 MiB, every 97th entry past RECORD_BYTES
+    let (written, handed) = entries(5000, true, RECORD_BYTES + 4000);
+    let raw = written.concat();
+    let (path, bytes, largest) = write(&mut RunCompressor::default(), "blocks", &handed);
+    let mut whole = vec![0u8; bytes as usize];
+    RunDecompressor::default()
+        .read_run(&path, &mut whole)
         .unwrap();
-    let (mut w, calls) = counting_writer(full, 0);
-    // the compressed frame reaches the file by then or at the finish
-    let err = match append_capped(&mut w, &run, RECORD_BYTES, false) {
-        Err(e) => e,
-        Ok(_) => w.finish().unwrap_err(),
-    };
-    assert!(format!("{err:#}").contains("No space left"), "{err:#}");
-    // the run's buffer, then the end of the writing
-    assert_eq!(calls.load(Ordering::Relaxed), 2);
-}
-
-#[test]
-fn a_panic_on_the_thread_is_the_error_and_grown_is_told_of_what_reached_the_file() {
-    let (_, handed) = entries(20, false, 0);
-    let path = path("grown-panics");
-    let run = pieces(&handed, &[10]);
-    let (mut w, calls) = counting_writer(file(&path), 1);
-    let err = append_err(&mut w, &run);
-    drop(w);
-    std::fs::remove_file(&path).unwrap();
-    assert!(format!("{err:#}").contains("panicked"), "{err:#}");
-    // the call that panicked, then the one of the unwinding
-    assert_eq!(calls.load(Ordering::Relaxed), 2);
-}
-
-#[test]
-fn a_first_run_past_the_compressions_bound_is_refused() {
-    let (_, handed) = entries(20, false, 0);
-    let path = path("first-past-the-bound");
-    let run = pieces(&handed, &[]);
-    let mut w = writer(&path, 8, default_level());
-    let err = append_err(&mut w, &run);
-    drop(w);
-    std::fs::remove_file(&path).unwrap();
-    assert!(format!("{err:#}").contains("does not fit"), "{err:#}");
-}
-
-#[test]
-fn a_range_whose_bytes_are_not_its_entries_is_refused() {
-    let (_, handed) = entries(20, false, 0);
-    let path = path("misstated");
-    let run = pieces(&handed, &[]);
-    let mut w = writer(&path, BOUND, default_level());
-    let (records, counts) = records_of(&run, RECORD_BYTES);
-    let ranges = run.iter().map(|e| e.iter().copied());
-    let err = w
-        .append_run(&[records[0] + 8], &counts, false, ranges)
-        .unwrap_err();
-    drop(w);
-    std::fs::remove_file(&path).unwrap();
-    assert!(format!("{err:#}").contains("less than it says"), "{err:#}");
-}
-
-#[test]
-fn a_range_said_to_be_empty_but_holding_entries_is_refused() {
-    let (_, handed) = entries(20, false, 0);
-    let path = path("not-empty");
-    let run = pieces(&handed, &[]);
-    let mut w = writer(&path, BOUND, default_level());
-    let err = w
-        .append_run(&[], &[0], false, run.iter().map(|e| e.iter().copied()))
-        .unwrap_err();
-    drop(w);
-    std::fs::remove_file(&path).unwrap();
-    assert!(format!("{err:#}").contains("more than it says"), "{err:#}");
-}
-
-/// The bytes of a run file of one run of `handed` (one range) at zstd `level`.
-fn compressed(name: &str, handed: &Handed, level: i32) -> Vec<u8> {
-    let path = path(name);
-    write_runs(&path, level, &[(handed, &[])]);
-    let bytes = std::fs::read(&path).unwrap();
-    std::fs::remove_file(&path).unwrap();
-    bytes
-}
-
-#[test]
-fn a_run_at_any_level_reads_back() {
-    let (written, handed) = entries(5000, true, 0);
-    // seekzstdsep takes any level, zstd's least to its greatest and beyond
-    for level in [i32::MIN, -131072, -1, 1, default_level(), 22, 23, i32::MAX] {
-        let path = path(&format!("level{level}"));
-        write_runs(&path, level, &[(&handed, &[])]);
-        let mut reader = RunReader::open(&path).unwrap();
-        assert!(read(&mut reader, 0, 0) == written.concat(), "level {level}");
-        std::fs::remove_file(&path).unwrap();
+    assert!(whole == raw, "the run read whole differs from its entries");
+    // each block from the file opened anew, only where it starts kept
+    let mut part = vec![0u8; part_bytes(bytes, largest)];
+    let (mut got, mut at, mut left, mut sum) = (Vec::new(), 0, bytes, 0);
+    while left > 0 {
+        let (len, next) = RunDecompressor::default()
+            .read_block(&path, at, &mut part, left, &mut sum)
+            .unwrap();
+        let (mut pos, mut count) = (0, 0);
+        while let Some(entry) = entry_span(&part[pos..len], true) {
+            (pos, count) = (pos + entry.len, count + 1);
+        }
+        assert_eq!(pos, len, "a block of whole entries");
+        assert!(len <= RECORD_BYTES || count == 1, "{count} entries");
+        got.extend_from_slice(&part[..len]);
+        (at, left) = (next, left - len as u64);
     }
-}
-
-#[test]
-fn a_higher_level_writes_less() {
-    let (_, handed) = entries(100_000, true, 0);
-    let high = compressed("high", &handed, 19);
-    let low = compressed("low", &handed, 1);
-    assert!(high.len() < low.len(), "{} >= {}", high.len(), low.len());
+    assert!(got == raw, "the blocks differ from the run's entries");
+    // bytes other than its name's are refused, as `read_run` refuses them
+    for (len, says) in [(bytes - 16, "more than"), (bytes + 16, "less than")] {
+        let (mut at, mut left, mut sum) = (0, len, 0);
+        let err = loop {
+            match RunDecompressor::default().read_block(&path, at, &mut part, left, &mut sum) {
+                Ok((n, next)) => (at, left) = (next, left - n as u64),
+                Err(err) => break err,
+            }
+        };
+        assert!(err.to_string().contains(says), "{err}");
+    }
+    std::fs::remove_file(&path).unwrap();
 }
 
 #[test]
 fn a_buffer_of_another_size_is_refused() {
     let (written, handed) = entries(20, false, 0);
     let bytes = written.concat().len();
-    let path = path("short");
-    write_runs(&path, default_level(), &[(&handed, &[])]);
-    let mut reader = RunReader::open(&path).unwrap();
-    for len in [bytes - 16, bytes + 16] {
+    let (path, _, _) = write(&mut RunCompressor::default(), "short", &handed);
+    // a block past the buffer, or the file ending before it is full
+    for (len, says) in [(bytes - 16, "too small"), (bytes + 16, "less than")] {
         let mut got = vec![0u8; len];
-        let err = reader.read(0, 0, &mut got).unwrap_err();
-        let says = format!("holds {bytes} bytes, its buffer takes {len}");
-        assert!(format!("{err:#}").contains(&says), "{err:#}");
+        let err = RunDecompressor::default()
+            .read_run(&path, &mut got)
+            .unwrap_err();
+        assert!(err.to_string().contains(says), "{err}");
     }
     std::fs::remove_file(&path).unwrap();
 }
 
 #[test]
 fn a_missing_run_file_fails_with_its_errno() {
-    let err = RunReader::open(&path("missing"))
-        .err()
-        .expect("no such file");
+    let err = RunDecompressor::default()
+        .read_run(&path("missing"), &mut [0u8; 8])
+        .expect_err("no such file");
     assert_eq!(errno_of(&err), Some(libc::ENOENT));
 }
 
@@ -1014,7 +273,146 @@ fn a_missing_run_file_fails_with_its_errno() {
 fn a_run_file_with_wrong_contents_fails_without_an_errno() {
     let path = path("garbage");
     std::fs::write(&path, b"not a zstd stream at all").unwrap();
-    let err = RunReader::open(&path).err().expect("not a run file");
+    let err = RunDecompressor::default()
+        .read_run(&path, &mut [0u8; 8])
+        .expect_err("not a run file");
     std::fs::remove_file(&path).unwrap();
     assert_eq!(errno_of(&err), None, "{err:#}");
+}
+
+#[test]
+fn a_run_file_with_a_byte_changed_is_refused_whole_and_a_block_at_a_time() {
+    // bytes no earlier entry holds, so that a block holds them as they are
+    // (an lz4 literal) and lz4 alone decompresses it with one changed
+    const MARK: &[u8] = b"\x01\x23\x45\x67\x89\xab\xcd\xef";
+    let (_, mut handed) = entries(5000, true, RECORD_BYTES + 4000);
+    handed[2500].0[8..16].copy_from_slice(MARK);
+    let (path, bytes, largest) = write(&mut RunCompressor::default(), "changed", &handed);
+    let mut file = std::fs::read(&path).unwrap();
+    let mark = file.windows(MARK.len()).position(|w| w == MARK);
+    file[mark.expect("the bytes as they are") + 4] ^= 0xff;
+    assert_refused(&path, &file, bytes, largest, LESS);
+}
+
+/// A run file refused as holding less than its name says, and one refused
+/// for its content checksum.
+const LESS: &str = "a run file holds less than its name says";
+const CONTENT: &str = "a run file's content checksum is invalid";
+
+/// The run file at `path`, its contents made `file`, is refused with
+/// `says`, read whole and a block at a time.
+fn assert_refused(path: &PathBuf, file: &[u8], bytes: u64, largest: u64, says: &str) {
+    std::fs::write(path, file).unwrap();
+    let whole = RunDecompressor::default().read_run(path, &mut vec![0u8; bytes as usize]);
+    let mut part = vec![0u8; part_bytes(bytes, largest)];
+    let (mut at, mut left, mut sum, mut block) = (0, bytes, 0, Ok(()));
+    while left > 0 && block.is_ok() {
+        block = RunDecompressor::default()
+            .read_block(path, at, &mut part, left, &mut sum)
+            .map(|(len, next)| (at, left) = (next, left - len as u64));
+    }
+    std::fs::remove_file(path).unwrap();
+    let (Err(whole), Err(block)) = (&whole, &block) else {
+        panic!("not refused: whole {whole:?}, a block at a time {block:?}");
+    };
+    for err in [whole, block] {
+        assert_eq!(err.to_string(), says);
+        assert_eq!(errno_of(err), None, "{err:#}");
+    }
+}
+
+/// A block's header (runfile.rs `BLOCK_HEADER`).
+const HEADER: usize = 16;
+
+/// Where each block of `file` starts, its header first, and where it ends.
+fn blocks(file: &[u8]) -> Vec<(usize, usize)> {
+    let mut at = 0;
+    std::iter::from_fn(|| {
+        let compressed = u32::from_ne_bytes(file.get(at..at + 4)?.try_into().unwrap());
+        let block = (at, at + HEADER + compressed as usize);
+        at = block.1;
+        Some(block)
+    })
+    .collect()
+}
+
+#[test]
+fn a_run_file_with_two_blocks_swapped_is_refused_whole_and_a_block_at_a_time() {
+    // as an lz4 frame's content checksum refused it: each block whole,
+    // its checksum with it, but the entries out of order
+    let (_, handed) = entries(5000, true, RECORD_BYTES + 4000);
+    let (path, bytes, largest) = write(&mut RunCompressor::default(), "swapped", &handed);
+    let file = std::fs::read(&path).unwrap();
+    let [(a, b), (_, c), ..] = blocks(&file)[..] else {
+        panic!("fewer than two blocks");
+    };
+    let swapped = [&file[b..c], &file[a..b], &file[c..]].concat();
+    assert_refused(&path, &swapped, bytes, largest, CONTENT);
+}
+
+#[test]
+fn a_block_header_short_of_its_entries_is_refused_whole_and_a_block_at_a_time() {
+    let (_, handed) = entries(5000, true, RECORD_BYTES + 4000);
+    let (path, bytes, largest) = write(&mut RunCompressor::default(), "short", &handed);
+    let mut file = std::fs::read(&path).unwrap();
+    // the first block's entries' bytes, one less
+    let len = u32::from_ne_bytes(file[4..8].try_into().unwrap());
+    file[4..8].copy_from_slice(&(len - 1).to_ne_bytes());
+    assert_refused(&path, &file, bytes, largest, LESS);
+}
+
+#[test]
+fn a_block_header_past_what_its_entries_compress_to_is_refused_unread() {
+    let (_, handed) = entries(5000, true, RECORD_BYTES + 4000);
+    let (path, bytes, largest) = write(&mut RunCompressor::default(), "header", &handed);
+    let mut file = std::fs::read(&path).unwrap();
+    // the first block's compressed bytes, 256 MiB
+    file[..4].copy_from_slice(&(256u32 << 20).to_ne_bytes());
+    std::fs::write(&path, &file).unwrap();
+    let whole = RunDecompressor::default().read_run(&path, &mut vec![0u8; bytes as usize]);
+    let mut part = vec![0u8; part_bytes(bytes, largest)];
+    let mut reader = RunDecompressor::default();
+    let block = reader.read_block(&path, 0, &mut part, bytes, &mut 0);
+    std::fs::remove_file(&path).unwrap();
+    for (read, err) in [("whole", whole), ("a block", block.map(|_| ()))] {
+        let err = err.expect_err(read);
+        assert_eq!(err.to_string(), LESS);
+    }
+    // the buffer no wider than a part's entries compress to at most
+    let most = lz4::block::compress_bound(part.len()).unwrap();
+    let capacity = reader.capacity();
+    assert!(capacity <= most, "{capacity} bytes, past {most}");
+}
+
+#[test]
+fn ranges_are_the_cuts_with_entries() {
+    let r: Vec<_> = ranges(&[2, 2, 5], 8).collect();
+    assert_eq!(r, vec![(0, 0, 2), (2, 2, 5), (3, 5, 8)]);
+    let r: Vec<_> = ranges(&[0, 8], 8).collect();
+    assert_eq!(r, vec![(1, 0, 8)]);
+    assert_eq!(ranges(&[], 3).collect::<Vec<_>>(), vec![(0, 0, 3)]);
+}
+
+#[test]
+fn a_range_directory_names_its_index_and_range() {
+    assert_eq!(range_dir_name(3, 17), "i3-r17");
+}
+
+#[test]
+fn a_run_name_reads_back() {
+    let name = RunName {
+        worker: 7,
+        k: 12,
+        chain: 9,
+        bytes: 123456,
+        largest: 70008,
+    };
+    assert_eq!(name.to_name(), "w7-k12-s9-b123456-e70008");
+    assert_eq!(RunName::parse(&name.to_name()), Some(name));
+    // a run being written, and anything else, is no run
+    assert_eq!(RunName::parse(&RunName::writing_name(7, 12)), None);
+    assert_eq!(RunName::parse("w7-k12-b5"), None);
+    assert_eq!(RunName::parse("w7-k12-s9-b5"), None);
+    assert_eq!(RunName::parse("w7-k12-s9-b5-e8-x"), None);
+    assert_eq!(RunName::parse("i3-r1"), None);
 }

@@ -1,4 +1,4 @@
-use ppbl_ring::merge_budget::{choose_premerge, room, share_left, RECORD_BYTES};
+use ppbl_ring::merge_budget::{choose_premerge, RECORD_BYTES};
 
 const C: u64 = RECORD_BYTES as u64;
 
@@ -99,36 +99,4 @@ fn rounds_past_the_budget_at_one_input_a_writer_end_there() {
     let mut writers: Vec<usize> = left.iter().map(|i| i.0).collect();
     writers.sort_unstable();
     assert_eq!(writers, vec![0, 1, 2, 3, 4]);
-}
-
-/// The rooms of a range's inputs of these `largest` records within
-/// `budget`, as `Merge::open_inputs` gives them.
-fn rooms_of(largest: &[usize], budget: usize) -> Vec<usize> {
-    let share = share_left(largest.iter().copied(), budget);
-    largest.iter().map(|&l| room(l, share)).collect()
-}
-
-#[test]
-fn a_streamed_inputs_room_is_its_record_and_a_share_of_what_they_leave() {
-    // 32 inputs of a record in 32 MiB: 960 KiB left each, a room of 1 MiB
-    assert_eq!(rooms_of(&[RECORD_BYTES; 32], 32 << 20), [1 << 20; 32]);
-    // 1,000 inputs of a record pass it: nothing left
-    assert_eq!(share_left([RECORD_BYTES; 1000].into_iter(), 32 << 20), 0);
-    // records 8-byte aligned up (3 of 104), what they leave aligned down
-    assert_eq!(rooms_of(&[100, 100, 100], 1000), [328; 3]);
-}
-
-#[test]
-fn unequal_records_take_rooms_within_the_budget_or_their_records() {
-    // a record of 64 KiB and 15 of 1 KiB within 128 KiB: a sixteenth of the
-    // budget for each 1 KiB would take 184 KiB
-    let mut largest = vec![1 << 10; 15];
-    largest.push(RECORD_BYTES);
-    let budget = 128 << 10;
-    let rooms = rooms_of(&largest, budget);
-    let held: usize = largest.iter().sum();
-    assert!(rooms.iter().sum::<usize>() <= budget.max(held), "{rooms:?}");
-    assert!(rooms.iter().zip(&largest).all(|(r, l)| r >= l), "{rooms:?}");
-    // records past the budget: each room its record alone
-    assert_eq!(rooms_of(&[RECORD_BYTES; 3], budget), [RECORD_BYTES; 3]);
 }

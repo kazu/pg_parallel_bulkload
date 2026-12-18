@@ -2,8 +2,8 @@
 //! entries are formed into a bump context and listed with their first key
 //! column; at the input run boundary (or `limit` bytes without `reserve_run`),
 //! or at the end, they are sorted
-//! with `KeyCompare`, cut at the index's range pivots and appended as a
-//! run to the process's file of that index (runs.rs).  A
+//! with `KeyCompare`, cut at the index's range pivots and written as run
+//! files, one a range (empty ranges write none; runs.rs).  A
 //! unique index enforced during the sort (DUPLICATE_ERRORS = 0) is checked
 //! here for equal keys inside the buffer, as tuplesort's enforceUnique;
 //! equal keys across buffers or processes are found by the merge (runs.rs).

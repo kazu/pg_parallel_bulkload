@@ -82,8 +82,6 @@ See the [pg_bulkload options](https://ossc-db.github.io/pg_bulkload/pg_bulkload.
 | `SORT_BUFFER_BYTES` | `maintenance_work_mem` divided by the index count, at least 1 MiB | Determines the run size when `RUN_RECORDS` is unset. TOAST index runs use this byte limit and also split when the chunk ID decreases. |
 | `RUN_RECORDS` | Derived from the sort budget and maximum uncompressed frame size | Input rows per sorted run. Runs align to input frame boundaries. Memory use includes entries and heap extents. |
 | `RUN_DIR` | PostgreSQL temporary-file directory | Directory for run files. Startup recovery cleans up runs in the default location. |
-| `RUN_COMPRESSION_LEVEL` | 3 | Zstandard compression level passed to seekzstdsep for runs. |
-| `RUN_REMOVE` | `MERGED` | Remove the run directory after merging (`MERGED`) or at the end of the load (`END`). |
 | `INDEX_EXTENT_BLOCKS` | 64 | Index pages allocated at a time. |
 | `SAMPLE_SEED` | 1 | Seed for key-range sampling. |
 | `INDEX_STATS` | NO | Log per-index sorting and run-writing times summed over the workers. |

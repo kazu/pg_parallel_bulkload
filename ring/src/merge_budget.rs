@@ -6,23 +6,6 @@
 /// there, a quarter here: MERGE_RANGE_BYTES of 32 MB holds 512 inputs').
 pub const RECORD_BYTES: usize = 64 << 10;
 
-/// The bytes a merge reads an input of a range past its budget into at a
-/// time: the input's `largest` record, 8-byte aligned, and the `share`
-/// each input takes of what their records leave of the budget
-/// (`share_left`).
-pub fn room(largest: usize, share: usize) -> usize {
-    largest.next_multiple_of(8) + share
-}
-
-/// What a range's inputs of `largest` records, each in its `room`, leave
-/// of `budget`, shared evenly, 8-byte aligned down: none when they pass it,
-/// so that their rooms hold the budget, or their records when more.
-pub fn share_left(largest: impl ExactSizeIterator<Item = usize>, budget: usize) -> usize {
-    let inputs = largest.len();
-    let held: usize = largest.map(|l| room(l, 0)).sum();
-    budget.saturating_sub(held).checked_div(inputs).unwrap_or(0) / 8 * 8
-}
-
 /// One round of a job's merges ahead of its own, over its inputs `(writer,
 /// buffer bytes, bytes)`: groups of one writer's inputs, each to be merged
 /// into one input of a record's buffer before the caller asks again.  None

@@ -82,8 +82,6 @@ INPUT、OUTPUT、TYPE、WRITER、FILTER、重複・制約・badfileの設定は 
 | `SORT_BUFFER_BYTES` | `maintenance_work_mem` ÷ 索引数（最小 1 MiB） | `RUN_RECORDS` 未指定時の run の長さを決める予算。TOAST の索引の run はソートせず、このバイト数と、chunk_id が前より小さくなった所（2^32 − 1 を越えた所など）で区切る |
 | `RUN_RECORDS` | ソート予算 ÷ 最大フレーム展開後サイズ のフレーム数ぶんの行 | 表の索引の run 1 本に入れる入力の行数。入力フレームの境界に切り上げる。メモリ使用量には entry とヒープ区間も含まれる |
 | `RUN_DIR` | PostgreSQL の一時ファイルの場所（`temp_tablespaces` に従う `pgsql_tmp`） | run のファイルを置くディレクトリ（無ければ作る）。デフォルトの場所以外では、クラッシュで残った run を再起動が消さない |
-| `RUN_COMPRESSION_LEVEL` | zstd のデフォルト（3） | run を圧縮する zstd のレベル。そのまま seekzstdsep に渡す |
-| `RUN_REMOVE` | `MERGED` | run のディレクトリを消す時期。`MERGED` はマージが全部終わった直後、`END` はロードの終わり |
 | `INDEX_EXTENT_BLOCKS` | 64 | 索引ページを一度に取るブロック数 |
 | `SAMPLE_SEED` | 1 | キー範囲の標本の乱数 seed |
 | `INDEX_STATS` | NO | YES で、段の LOG の後に、表の全索引について索引ごとの sort と run の書き出しの時間（全ワーカーの合計）を 1 行で出す |

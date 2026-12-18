@@ -25,7 +25,6 @@ pub mod stage;
 pub mod sync;
 pub mod toast;
 
-pub mod read_ahead;
 pub mod run;
 pub mod runfile;
 pub mod tempfiles;

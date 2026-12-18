@@ -146,18 +146,30 @@ pub fn set_external_fd_limit(limit: usize) {
     EXTERNAL_FD_LIMIT.store(limit, Ordering::Relaxed);
 }
 
+static MOST_EXTERNAL_FDS: AtomicUsize = AtomicUsize::new(0);
+
+/// The most descriptors the process counted at once since the last call.
+pub fn take_most_external_fds() -> usize {
+    MOST_EXTERNAL_FDS.swap(external_fds(), Ordering::Relaxed)
+}
+
+fn count_external_fd() {
+    let held = EXTERNAL_FDS.fetch_add(1, Ordering::Relaxed) + 1;
+    MOST_EXTERNAL_FDS.fetch_max(held, Ordering::Relaxed);
+}
+
 #[no_mangle]
 pub extern "C-unwind" fn AcquireExternalFD() -> bool {
     if external_fds() >= EXTERNAL_FD_LIMIT.load(Ordering::Relaxed) {
         return false;
     }
-    EXTERNAL_FDS.fetch_add(1, Ordering::Relaxed);
+    count_external_fd();
     true
 }
 
 #[no_mangle]
 pub extern "C-unwind" fn ReserveExternalFD() {
-    EXTERNAL_FDS.fetch_add(1, Ordering::Relaxed);
+    count_external_fd();
 }
 
 #[no_mangle]

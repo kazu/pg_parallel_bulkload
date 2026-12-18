@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 root=${BENCH_ROOT:-tmp/seekzstd-bench-$(date +%Y%m%d-%H%M%S)}
 suite=$(basename "$root")
 compose=(docker compose -p ppbl-task008-seekzstd -f docker/parallel/compose.yaml -f docker/bench/seekzstd-compose.yaml)
-export PROFILE=0 WAL_LEVEL=minimal BENCH_MEM_LIMIT=${BENCH_MEM_LIMIT:-38g}
+export PROFILE=0 WAL_LEVEL=minimal BENCH_MEM_LIMIT=38g
 export PARITY_LOADER=/parity/ppbl-loader.sh
 export TASK008_BENCH_IMAGE=${BENCH_NEW_IMAGE:-ppbl-seekzstdsep-candidate:0} BENCH_CPUS=1
 if [[ $(docker inspect -f '{{.State.Running}}' ppbl-task008-existing-db-1 2>/dev/null) == true ]]; then
@@ -49,13 +49,8 @@ for bytes in ${BENCH_SIZES:-268435456 1073741824 4294967296}; do
     for repeat in ${BENCH_REPEATS:-1 2 3}; do
         # kazu: reuse pg_bulkload measurements; one plain and one FIFO per size.
         specs=()
-        # BENCH_PGB=0: the candidates only, pg_bulkload measured by an earlier
-        # run; BENCH_PGB=pipe: pg_bulkload by FIFO alone
-        case ${BENCH_PGB:-1} in
-            0) ;;
-            pipe) specs=('pipe 1') ;;
-            *) specs=('plain 1' 'pipe 1') ;;
-        esac
+        # BENCH_PGB=0: the candidates only, pg_bulkload measured by an earlier run
+        [[ ${BENCH_PGB:-1} == 0 ]] || specs=('plain 1' 'pipe 1')
         for cores in ${BENCH_WORKERS:-8 1 2 4 16}; do
             specs+=("old $cores" "new $cores")
         done
@@ -71,11 +66,8 @@ for bytes in ${BENCH_SIZES:-268435456 1073741824 4294967296}; do
             export BENCH_CPUS=$cpus
             role=candidate executable=/parity/loader.sh suffix=.seek.zst
             export TASK008_BENCH_IMAGE=${BENCH_NEW_IMAGE:-ppbl-seekzstdsep-candidate:0}
-            # BENCH_OLD_LOADER_OPTS: the old side's own (an image without an option)
-            loader_opts=${BENCH_LOADER_OPTS:-}
             case $variant in
-                old) TASK008_BENCH_IMAGE=${BENCH_OLD_IMAGE:-ppbl-seekzstdsep-whole-before:0}
-                     loader_opts=${BENCH_OLD_LOADER_OPTS-$loader_opts};;
+                old) TASK008_BENCH_IMAGE=${BENCH_OLD_IMAGE:-ppbl-seekzstdsep-whole-before:0};;
                 plain) role=baseline; executable=pg_bulkload; suffix=.data;;
                 pipe) role=baseline; executable=pg_bulkload;;
             esac
@@ -88,7 +80,7 @@ for bytes in ${BENCH_SIZES:-268435456 1073741824 4294967296}; do
                 > "$root/resource-${bytes}-${variant}-${cpus}-${repeat}.txt"
             "${compose[@]}" exec -T -u postgres \
                 -e PARITY_LOADER -e PPBL_LIBRARY_PREPARED=1 \
-                -e PARITY_WORKERS="$cpus" -e PARITY_LOADER_OPTS="MERGE_WORKERS=$cpus EXTENT_BLOCKS=128${loader_opts:+ $loader_opts}" \
+                -e PARITY_WORKERS="$cpus" -e PARITY_LOADER_OPTS="MERGE_WORKERS=$cpus EXTENT_BLOCKS=128" \
                 -e BENCH_LOADER="$executable" -e BENCH_SUITE="$suite/$path" \
                 -e BENCH_INPUT_SUFFIX="$suffix" \
                 db timeout --kill-after=2s 1800s bash /bench/case.sh indexes direct 0 "$repeat"

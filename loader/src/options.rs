@@ -25,10 +25,6 @@
 //! missing); unset, in the temporary directory fd.c would use
 //! (`temp_tablespaces`), where a restart removes what a crash leaves.  A
 //! RUN_DIR elsewhere is not cleaned by a restart.
-//! RUN_REMOVE (MERGED) removes the run directory once the merge is done
-//! (MERGED) or at the load's end (END).
-//! RUN_COMPRESSION_LEVEL is the zstd level the runs are compressed at, given
-//! to seekzstdsep as it is (unset, seekzstdsep's: zstd's default).
 //! INDEX_STATS (NO: YES logs, after the stage line, what the workers spent
 //! sorting and writing the runs of each of the table's indexes).
 //!
@@ -43,9 +39,6 @@ use pgrx::PgSqlErrorCode;
 use ppbl_ring::frames::inputs::{
     glob_inputs, glob_matches, input_file, is_glob, tbl_suffix, GlobError,
 };
-
-use ppbl_ring::runfile;
-use ppbl_ring::tempfiles::RunRemove;
 
 use crate::bl;
 use crate::load::{self, CsvFormat, Options};
@@ -111,16 +104,6 @@ fn parse_fraction(value: &str) -> f64 {
         );
     }
     f
-}
-
-/// RUN_COMPRESSION_LEVEL: seekzstdsep's zstd level, as it is given.
-fn parse_level(value: &str) -> i32 {
-    i32::try_from(fmgr::strtoint64(value)).unwrap_or_else(|_| {
-        error::raise(
-            PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE,
-            format!("value \"{value}\" is out of range"),
-        )
-    })
 }
 
 /// `ASSERT_ONCE`.
@@ -393,8 +376,6 @@ pub fn ppbl_load(call: Call) -> Datum {
         sort_buffer_bytes: 0,
         run_records: 0,
         run_dir: None,
-        run_remove: RunRemove::Merged,
-        run_compression_level: runfile::default_level(),
         index_extent_blocks: INDEX_EXTENT_BLOCKS,
         verify_index_order: true,
         index_stats: false,
@@ -456,18 +437,8 @@ pub fn ppbl_load(call: Call) -> Datum {
             opts.sort_buffer_bytes = parse_int64(value, 1024 * 1024) as usize;
         } else if keyword_is(keyword, "RUN_RECORDS") {
             opts.run_records = parse_int64(value, 1) as u64;
-        } else if keyword_is(keyword, "RUN_COMPRESSION_LEVEL") {
-            opts.run_compression_level = parse_level(value);
         } else if keyword_is(keyword, "RUN_DIR") {
             opts.run_dir = Some(value.into());
-        } else if keyword_is(keyword, "RUN_REMOVE") {
-            opts.run_remove = RunRemove::parse(value).unwrap_or_else(|| {
-                // pg_bulkload's choice
-                error::raise(
-                    PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE,
-                    format!("invalid {keyword} \"{value}\""),
-                )
-            });
         } else if keyword_is(keyword, "INDEX_EXTENT_BLOCKS") {
             opts.index_extent_blocks = parse_int64(value, 1) as u32;
         } else if keyword_is(keyword, "VERIFY_INDEX_ORDER") {

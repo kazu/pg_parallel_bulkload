@@ -76,8 +76,7 @@ pub struct Phase {
     /// the jobs that merged a range, for the stage line (`summary`): how
     /// many, the fewest and most runs one merged, the fewest and most inputs
     /// it merged them as (runs that follow one another one), the most bytes
-    /// one held to read them (`Merge::window`: not the buffers read ahead),
-    /// their time in µs in all and at most
+    /// one held to read them, their time in µs in all and at most
     pub jobs: AtomicU32,
     pub runs_min: AtomicU32,
     pub runs_max: AtomicU32,
@@ -541,10 +540,11 @@ pub fn work(
             if r <= range_pivots.len() {
                 let low = (r > 0).then(|| range_pivots[r - 1]);
                 let high = range_pivots.get(r).copied();
-                let runs = (!files.has_unranged_workers()).then(|| files.slices(local_i, r).0);
+                files.prepare_range(local_i, r, &cmp, low, high);
+                let (runs, _) = files.slices(local_i, r);
                 let began = Instant::now();
                 let read = files.read_time();
-                let (levels, window, source_runs) = build_range(
+                let (levels, window) = build_range(
                     region,
                     i,
                     heap,
@@ -557,10 +557,12 @@ pub fn work(
                     high,
                     &mut *jobs.sink,
                 );
+                // this job alone reads the range, and no run is written now
+                files.remove_range(local_i, r);
                 note_job(
                     p,
                     (i, r),
-                    runs.unwrap_or(source_runs),
+                    runs,
                     window as u64,
                     began.elapsed(),
                     files.read_time() - read,
@@ -793,14 +795,11 @@ fn build_range(
     low: Option<IndexTuple>,
     high: Option<IndexTuple>,
     sink: &mut GroupSink<'_>,
-) -> (Vec<(BlockNumber, BlockNumber)>, usize, usize) {
+) -> (Vec<(BlockNumber, BlockNumber)>, usize) {
     let b = build(region, build_no);
     let unique = (b.unique != 0).then(|| spool::unique_of(index));
     let budget = phase(region).merge_bytes as usize;
     let mut runs = files.merge_within(local_i, r..r + 1, cmp, unique, budget);
-    if files.has_unranged_workers() {
-        runs.set_bounds(low, high);
-    }
     let old_locator = b.old_locator;
     // memcomparable keys: the bounds' keys, and the current old entry's key
     // and heap TID, which it compares with as a run's entry
@@ -974,7 +973,7 @@ fn build_range(
     p.premerge_us
         .fetch_add(took.as_micros() as u64, Ordering::Relaxed);
     p.premerge_bytes.fetch_add(bytes, Ordering::Relaxed);
-    (levels, runs.window(), runs.source_runs())
+    (levels, runs.window())
 }
 
 /// Every process closed its spools (a merge-only process has none and

@@ -199,8 +199,6 @@ pub fn direct_load(call: Call) -> Datum {
         sort_buffer_bytes: 0,
         run_records: 0,
         run_dir: None,
-        run_remove: ppbl_ring::tempfiles::RunRemove::Merged,
-        run_compression_level: ppbl_ring::runfile::default_level(),
         index_extent_blocks: crate::options::INDEX_EXTENT_BLOCKS,
         verify_index_order: true,
         index_stats: false,
@@ -636,7 +634,7 @@ pub fn runs_roundtrip(call: Call) -> Datum {
 /// step 14): its entries read (as stored: no posting lists) and put in heap
 /// order, the order the rows reach the loader's sort buffers, then sorted
 /// in k buffers of equal size (`sort`), written as k
-/// runs (`write`; the compression and the files' writes in it),
+/// runs (`write`; the compression in it and the files' writes alone),
 /// merged back (`merge`: the k-way merge with the runs' reads, which `read`
 /// gives alone, their decompression included), and merged
 /// again into the index's new file (`merge_build`: that whole pass, the
@@ -703,6 +701,7 @@ pub fn stage2(call: Call) -> Datum {
             writer.write_run_after(i, c, &[], follows);
             last = c.last();
         }
+        let (compress, pwrite) = writer.write_times();
         let local = writer.finish().expect("the local runs");
         let write_secs = secs(began);
         let files = RunFiles::local(local, Vec::new());
@@ -762,11 +761,13 @@ pub fn stage2(call: Call) -> Datum {
             Datum::from(runs as i32),
             sort_secs.into_datum().expect("a float8"),
             write_secs.into_datum().expect("a float8"),
+            compress.as_secs_f64().into_datum().expect("a float8"),
+            pwrite.as_secs_f64().into_datum().expect("a float8"),
             merge_secs.into_datum().expect("a float8"),
             read_secs.into_datum().expect("a float8"),
             merge_build_secs.into_datum().expect("a float8"),
         ];
-        call.put_values(&row, &[false; 8]);
+        call.put_values(&row, &[false; 10]);
         blocks.reset();
         cx.reset();
     }

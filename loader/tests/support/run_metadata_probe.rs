@@ -28,18 +28,15 @@ pub(crate) fn retained_bytes(call: Call) -> Datum {
         unranged_workers: if unranged { vec![0] } else { Vec::new() },
         ..RunFiles::default()
     };
-    let mut merge = files.merge_within(0, 0..1, &cmp, None, 1024 * 1024);
-    if unranged {
-        merge.set_bounds(None, None);
-    }
-    // Open the file and its existing seek table before measuring the planner.
-    drop(files.opened(0));
     let before = live_bytes();
-    let inputs = merge.list_inputs(0);
+    files.prepare_range(0, 0, &cmp, None, None);
+    let runs = files.range_files(0, 0);
     let held = live_bytes().wrapping_sub(before);
-    assert_eq!(inputs.len(), 1);
-    assert_eq!(inputs[0].parts.len(), expected);
-    assert_eq!(super::input_bytes(&inputs[0]), expected * 16);
+    assert_eq!(runs.len(), expected);
+    assert_eq!(
+        runs.iter().map(|run| run.name.bytes).sum::<u64>(),
+        expected as u64 * 16
+    );
     indexes.close();
     rel.close(NO_LOCK);
     Datum::from(held)

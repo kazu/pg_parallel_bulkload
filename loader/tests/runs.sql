@@ -12,7 +12,7 @@ RETURNS TABLE (index_name text, range int, runs bigint, entries bigint, in_order
 AS '$libdir/ppbl', 'probe_runs_roundtrip' LANGUAGE C STRICT;
 CREATE FUNCTION runs.stage2(regclass, int)
 RETURNS TABLE (index_name text, entries bigint, runs int,
-               sort_secs float8, write_secs float8,
+               sort_secs float8, write_secs float8, compress_secs float8, pwrite_secs float8,
                merge_secs float8, read_secs float8, merge_build_secs float8)
 AS '$libdir/ppbl', 'probe_stage2' LANGUAGE C STRICT;
 CREATE FUNCTION runs.extent_boundary(regclass) RETURNS bigint
@@ -119,9 +119,9 @@ BEGIN
     IF EXISTS (SELECT 1 FROM costs WHERE entries <> 50000 OR runs <> 4) THEN
         RAISE EXCEPTION 'stage2: entries or runs off';
     END IF;
-    IF EXISTS (SELECT 1 FROM costs WHERE sort_secs <= 0 OR write_secs <= 0
-               OR merge_secs <= 0 OR read_secs <= 0 OR merge_build_secs <= 0
-               OR read_secs > merge_secs) THEN
+    IF EXISTS (SELECT 1 FROM costs WHERE sort_secs <= 0 OR write_secs <= 0 OR compress_secs <= 0
+               OR pwrite_secs <= 0 OR merge_secs <= 0 OR read_secs <= 0 OR merge_build_secs <= 0
+               OR compress_secs + pwrite_secs > write_secs OR read_secs > merge_secs) THEN
         RAISE EXCEPTION 'stage2: a time was not measured';
     END IF;
     IF EXISTS (SELECT 1 FROM runs.roundtrip('runs.sample', 1, 1073741824, false)

@@ -121,22 +121,23 @@ fn unranged_planning_retains_no_per_run_allocation() {
 fn write_runs(count: usize) {
     let mut image = [0u8; 16];
     image[6..8].copy_from_slice(&16u16.to_ne_bytes());
-    use ppbl_ring::runfile::{default_level, RunFileName, RunFileWriter};
+    use ppbl_ring::runfile::{range_dir_name, RunCompressor, RunName};
 
-    let dir = Path::new("run-metadata-test");
-    fs::create_dir_all(dir).unwrap();
-    let filename = RunFileName {
-        worker: 0,
-        index: 0,
-    }
-    .to_name();
-    let file = fs::File::create(dir.join(filename)).unwrap();
-    let mut writer = RunFileWriter::create(file, image.len(), default_level(), || Ok(())).unwrap();
+    let dir = Path::new("run-metadata-test").join(range_dir_name(0, 0));
+    fs::create_dir_all(&dir).unwrap();
+    let mut compressor = RunCompressor::default();
     for k in 0..count {
-        let entry = std::iter::once((image.as_slice(), &[][..]));
-        writer
-            .append_run(&[image.len() as u32], &[1], k > 0, std::iter::once(entry))
+        let mut block = Vec::new();
+        let (bytes, largest) = compressor
+            .compress_run(&mut block, std::iter::once((image.as_slice(), &[][..])))
             .unwrap();
+        let name = RunName {
+            worker: 0,
+            k: k as u32,
+            chain: 0,
+            bytes,
+            largest,
+        };
+        fs::write(dir.join(name.to_name()), block).unwrap();
     }
-    writer.finish().unwrap();
 }

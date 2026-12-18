@@ -82,7 +82,6 @@ pub fn init_shared(
     sort_buffer_bytes: usize,
     runs_dir: &Path,
     stat_indexes: usize,
-    run_level: i32,
 ) {
     {
         let header = shm::zeroed::<SpoolShared>(region.bytes_mut());
@@ -92,7 +91,7 @@ pub fn init_shared(
             resolve_sort_budget(sort_buffer_bytes, header.nindexes as usize) as u64;
         header.stat_indexes = stat_indexes as u64;
     }
-    runs::init_shared(runs_region(region, nworkers), seg, runs_dir, run_level);
+    runs::init_shared(runs_region(region, nworkers), seg, runs_dir);
 }
 
 fn header(region: shm::Region) -> &'static SpoolShared {

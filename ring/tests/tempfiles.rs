@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use ppbl_ring::tempfiles::{dir_name, logged, remove_file, remove_tree, RunRemove, Usage, PREFIX};
+use ppbl_ring::tempfiles::{dir_name, logged, remove_file, remove_tree, Usage, PREFIX};
 
 fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("ppbl-tempfiles-{}-{name}", std::process::id()));
@@ -34,36 +34,21 @@ fn log_temp_files_logs_files_of_its_kilobytes_and_more() {
 }
 
 #[test]
-fn usage_is_past_the_limit_once_the_total_is() {
+fn usage_refuses_what_passes_the_limit_and_counts_nothing_of_it() {
     let mut u = Usage::default();
-    assert!(u.resize(0, 1024, 2));
-    assert!(u.resize(0, 1024, 2));
-    assert!(!u.resize(0, 1, 2));
-    assert_eq!(u.bytes(), 2049);
+    assert!(u.grow(1024, 2));
+    assert!(u.grow(1024, 2));
+    assert!(!u.grow(1, 2));
+    assert_eq!(u.bytes(), 2048);
     u.shrink(1024);
-    assert!(u.resize(0, 1, 2));
-    assert_eq!(u.bytes(), 1026);
-}
-
-#[test]
-fn a_resize_follows_the_file_shrinking_and_counts_a_growth_past_the_limit() {
-    let mut u = Usage::default();
-    assert!(u.resize(0, 1000, 1));
-    // a file shrinks: an append cuts its seek table off, then writes a first
-    // frame that may be smaller
-    assert!(u.resize(1000, 975, 1));
-    assert_eq!(u.bytes(), 975);
-    // past the limit: refused, yet counted, as the bytes are on the file
-    assert!(!u.resize(975, 1100, 1));
-    assert_eq!(u.bytes(), 1100);
-    u.shrink(1100);
-    assert_eq!(u.bytes(), 0);
+    assert!(u.grow(1, 2));
+    assert_eq!(u.bytes(), 1025);
 }
 
 #[test]
 fn no_limit_counts_everything() {
     let mut u = Usage::default();
-    assert!(u.resize(0, u64::MAX / 2, -1));
+    assert!(u.grow(u64::MAX / 2, -1));
     assert_eq!(u.bytes(), u64::MAX / 2);
 }
 
@@ -101,13 +86,4 @@ fn a_missing_tree_is_nothing_to_remove() {
     let mut calls = 0;
     remove_tree(&dir, &mut |_: &Path, _| calls += 1).unwrap();
     assert_eq!(calls, 0);
-}
-
-#[test]
-fn run_remove_takes_its_two_values_in_any_case() {
-    assert_eq!(RunRemove::parse("MERGED"), Some(RunRemove::Merged));
-    assert_eq!(RunRemove::parse("merged"), Some(RunRemove::Merged));
-    assert_eq!(RunRemove::parse("End"), Some(RunRemove::End));
-    assert_eq!(RunRemove::parse("MERGE"), None);
-    assert_eq!(RunRemove::parse(""), None);
 }
