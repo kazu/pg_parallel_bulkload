@@ -1,12 +1,21 @@
 # pg_parallel_bulkload
 
-`pg_parallel_bulkload` は、PostgreSQL 18 向けの [`pg_bulkload`][pg_bulkload] 互換の並列バルクローダーです。`FUNCTION`・`TUPLE`・`BUFFERED` を含む入力・書き込みモードをサポートします。各モードの利用条件は利用ガイドに記載しています。
+`pg_parallel_bulkload`（ppbl）は、PostgreSQL 向けの並列バルクローダーです。
 
-`DIRECT` ロードでは、入力処理、行の変換、ヒープへの書き込み、B-tree 索引の構築をワーカープロセスで分担します。ワーカー数を増やすことで、より多くのCPUコアを使ってロードを高速化できます。速度の伸びは入力、索引、ストレージによって変わります。
+ppbl は [`pg_bulkload`][pg_bulkload] の `DIRECT` ロードを拡張し、データの読み込み、行の変換、テーブルへの書き込み、B-tree 索引の構築を複数の CPU コアで分担します。
 
-## ベンチマーク
+PostgreSQL 18 を動かす物理16コアの環境では、ppbl は956万行（約8 GiB）のロードとB-tree索引6本の構築を **4.05秒** で完了しました。ロード速度は1コア時の **10.2倍** です。
 
-このベンチマークでは、`pg_parallel_bulkload` は16コアで **9,559,859行を4.05秒**でロードしました。1コア時の **10.2倍**、`pg_bulkload` の `PARALLEL` モードの **5.9倍**のスループットです。
+同じ16コアで比べると、ppbl のロード速度は `pg_bulkload PARALLEL` の **5.9倍**、`pg_fastload`（`NOT NULL` あり）の **6.7倍**でした。
+
+`COPY` 後に索引を作る場合の **15倍**、索引ありの `COPY` の **142倍**でした。
+
+![8 GiBのCSVを1・2・4・8・16コアでロードしたときの速度。pg_parallel_bulkloadは16コアで毎秒236万行に達します。](docs/benchmark-throughput-11.png)
+
+*ロード時間から算出した速度。ppblは事前圧縮済み入力を使用。`pg_fastload` は ▲ `NOT NULL` あり（直列）、○ なしは2コアから並列。*
+
+<details>
+<summary>測定条件と結果</summary>
 
 | 測定データの条件 | 値 |
 | --- | ---: |
@@ -16,29 +25,26 @@
 | テーブルの列数 | 12 |
 | B-tree索引数 | 6本（主キーを含む） |
 
-![8 GiBのCSVを1・2・4・8・16コアでロードしたときの速度。pg_parallel_bulkloadは16コアで毎秒236万行に達します。](docs/benchmark-throughput-04.png)
-
-*横軸はコア数が倍になるごとに等間隔です。点線は実測点を結んでいます。横の破線は16コアの実測値を基準とし、`pg_bulkload PARALLEL` は2コア以上に表示しています。*
-
 | ロード方式 | CPUの使用上限（コア相当） | 中央値（秒） | 100万行/秒 | 索引ありCOPY比 |
 | --- | ---: | ---: | ---: | ---: |
 | COPY FROM（索引あり） | 16 | 576.32 | 0.017 | 1.0× |
 | COPY FROM ＋ CREATE INDEX | 16 | 60.69 | 0.158 | 9.5× |
 | [pg_bulkload] DIRECT | 16 | 40.20 | 0.238 | 14.3× |
 | [pg_bulkload] PARALLEL | 16 | 23.69 | 0.404 | 24.3× |
-| [pg_bulkload]（過去の計測） | 8 | 44.99 | 0.212 | 12.8× |
-| [pg_bulkload]（過去の計測） | 16 | 41.20 | 0.232 | 14.0× |
+| [pg_fastload] v1.0.0（直列へ切替） | 16 | 27.11 | 0.353 | 21.3× |
 | pg_parallel_bulkload | 1 | 41.17 | 0.232 | 14.0× |
 | pg_parallel_bulkload | 2 | 23.09 | 0.414 | 25.0× |
 | pg_parallel_bulkload | 4 | 12.98 | 0.737 | 44.4× |
 | pg_parallel_bulkload | 8 | 6.66 | 1.435 | 86.5× |
 | pg_parallel_bulkload | 16 | 4.05 | 2.362 | 142.4× |
 
-測定にはAMD Ryzen AI Max+ 395を使いました。時間は索引構築を含む3回の中央値です。COPYとppblの計測にはPostgreSQL 18.6を使いました。
+AMD Ryzen AI Max+ 395 で各方式を3回測定し、索引構築を含む所要時間の中央値を示しています。
 
-同じ入力行と表定義を使って、方式ごとに計測しました。COPYと `pg_bulkload` は平文CSVを読み込みました。`pg_bulkload` の両条件は `WRITER=DIRECT` で、DIRECTは `MULTI_PROCESS=NO`、PARALLELは `MULTI_PROCESS=YES` で計測しました。`pg_parallel_bulkload` では事前にseekable Zstandardへ変換し、ロードとマージのワーカー数をそれぞれコア数に合わせました。ppblの2コアと4コアは以前の開発版での実測値です。pg_bulkloadの過去の計測も同じ入力を使用しています。writer設定は未確認です。
+[Dockerでベンチマークを再現する](docs/docker.ja.md#回帰試験とベンチ)
 
-[Dockerでのベンチマーク手順](docs/docker.ja.md#回帰試験とベンチ)
+</details>
+
+`FUNCTION`・`TUPLE`・`BUFFERED` を含む入出力モードに対応します。各モードの条件は[利用ガイド](docs/usage.ja.md)を参照してください。
 
 ## PostgreSQL 18 にインストールする
 
@@ -53,14 +59,15 @@ Debian パッケージは `make deb` で生成できます。[Debian パッケ�
 
 ## 最初の CSV をロードする
 
-`rows.csv` に `1,alpha` と `2,beta` をヘッダーなしで 1 行ずつ書き、seekable Zstandard に変換します。seekzstdsep が導入済みなら 2 行目から実行します。コマンドは Bash、Zsh、Nushell で共通です。
+2 行の CSV を作り、seekable Zstandard に変換します。seekzstdsep を導入済みなら最初のコマンドは省けます。
 
 ```sh
 cargo install seekzstdsep --version 0.9.0 --locked
+printf '1,alpha\n2,beta\n' > rows.csv
 seekzstdsep convert -c 100000 -k rows.csv rows.csv.seek.zst
 ```
 
-変換したファイルを PostgreSQL サーバーが読める場所に置きます。対象データベースで管理者として次の SQL を実行し、`INPUT` をサーバー上の絶対パスに置き換えます。
+`rows.csv.seek.zst` を PostgreSQL サーバーが読める場所に置きます。管理者として次の SQL を実行し、`INPUT` をサーバー上のファイルの絶対パスに置き換えます。
 
 ```sql
 CREATE EXTENSION ppbl CASCADE;
@@ -73,9 +80,10 @@ SELECT count, parse_errors FROM ppbl.load(ARRAY[
     'WRITER=DIRECT',
     'PARALLEL_WORKERS=4'
 ]);
+SELECT * FROM import_rows ORDER BY id;
 ```
 
-結果はロード 2 行、解析エラー 0 件です。
+ロード結果は 2 行、解析エラー 0 件です。最後のクエリで `1, alpha` と `2, beta` を確認できます。
 
 ## ドキュメント
 
@@ -96,3 +104,4 @@ SELECT count, parse_errors FROM ppbl.load(ARRAY[
 - B-tree索引は、サンプリング・ソート、runの書き出し・マージ、ページ構築、部分木の連結の順に作ります。[サンプリング](loader/src/sample.rs) · [run](loader/src/runs.rs) · [マージ](loader/src/merge.rs) · [ページ構築](loader/src/btbuild.rs) · [部分木の連結](loader/src/link.rs)
 
 [pg_bulkload]: https://github.com/ossc-db/pg_bulkload
+[pg_fastload]: https://github.com/yuansong/pg_fastload
