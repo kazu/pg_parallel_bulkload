@@ -1,10 +1,44 @@
 # pg_parallel_bulkload
 
-A PostgreSQL 18 bulk loader compatible with pg_bulkload. It supports the pg_bulkload input and writer modes, including `FUNCTION`, `TUPLE`, and `BUFFERED`. See the usage guide for the conditions that apply to each mode.
+pg_parallel_bulkload is a parallel bulk loader for PostgreSQL 18, compatible with [pg_bulkload]. It supports the pg_bulkload input and writer modes, including `FUNCTION`, `TUPLE`, and `BUFFERED`. See the usage guide for the conditions that apply to each mode.
 
 For `DIRECT` loads, worker processes share input processing, tuple conversion, heap writes, and B-tree construction. Increasing the worker count lets a load use more CPU cores. The speedup depends on the input, indexes, and storage.
 
-In one benchmark, loading 9,559,859 rows into an empty table with six B-tree indexes took **41.17 seconds with 1 CPU and 4.05 seconds with 16 CPUs**. Both runs used the same seekable Zstandard input and development snapshot (`1c9863ad`) on PostgreSQL 18.6. The figures are medians of three end-to-end runs per setting, with one load worker and one merge worker per CPU.
+## Benchmark
+
+On this workload, `pg_parallel_bulkload` loaded **9,559,859 rows in 4.05 seconds** with 16 CPU cores. That is **10.2×** its one-core throughput and **5.9×** the measured throughput of `pg_bulkload` in `PARALLEL` mode.
+
+| Benchmark data | Value |
+| --- | ---: |
+| Records in the input CSV | 9,559,859 |
+| Input CSV size before compression | About 8 GiB |
+| Target table before loading | Empty |
+| Target table columns | 12 |
+| B-tree indexes | 6, including the primary key |
+
+![8 GiB load throughput at 1, 2, 4, 8, and 16 cores. pg_parallel_bulkload reaches 2.36 million rows per second at 16 cores.](docs/benchmark-throughput-04.png)
+
+*Each step on the CPU axis doubles the core budget. Dotted lines connect measurements. Horizontal dashes use the 16-core measurements as reference levels. The `pg_bulkload PARALLEL` reference starts at 2 cores.*
+
+| Load method | CPU budget (cores) | Median time (s) | Million rows/s | vs. indexed COPY |
+| --- | ---: | ---: | ---: | ---: |
+| COPY FROM (indexes in place) | 16 | 576.32 | 0.017 | 1.0× |
+| COPY FROM, then CREATE INDEX | 16 | 60.69 | 0.158 | 9.5× |
+| [pg_bulkload] DIRECT | 16 | 40.20 | 0.238 | 14.3× |
+| [pg_bulkload] PARALLEL | 16 | 23.69 | 0.404 | 24.3× |
+| [pg_bulkload] (earlier run) | 8 | 44.99 | 0.212 | 12.8× |
+| [pg_bulkload] (earlier run) | 16 | 41.20 | 0.232 | 14.0× |
+| pg_parallel_bulkload | 1 | 41.17 | 0.232 | 14.0× |
+| pg_parallel_bulkload | 2 | 23.09 | 0.414 | 25.0× |
+| pg_parallel_bulkload | 4 | 12.98 | 0.737 | 44.4× |
+| pg_parallel_bulkload | 8 | 6.66 | 1.435 | 86.5× |
+| pg_parallel_bulkload | 16 | 4.05 | 2.362 | 142.4× |
+
+The benchmark ran on an AMD Ryzen AI Max+ 395. Times are medians of three runs and include index construction. The COPY and ppbl measurements used PostgreSQL 18.6.
+
+The methods were measured in separate sessions using the same source rows and table layout. COPY and `pg_bulkload` read plain CSV. Both `pg_bulkload` configurations used `WRITER=DIRECT`, with `MULTI_PROCESS=NO` for DIRECT and `MULTI_PROCESS=YES` for PARALLEL. `pg_parallel_bulkload` used seekable Zstandard input prepared before timing, with one load worker and one merge worker per CPU core. The 2-core and 4-core ppbl measurements use an earlier development build. The earlier pg_bulkload measurements use the same input, with the writer configuration unspecified in the record.
+
+[Docker benchmark setup](docs/docker.md#regression-tests-and-benchmarks)
 
 ## Install on PostgreSQL 18
 
@@ -60,3 +94,5 @@ The query returns 2 loaded rows and 0 parse errors.
 
 - [ppbl_load](loader/src/lib.rs) is the SQL entry point. [load.rs](loader/src/load.rs) handles loading, worker coordination, and the merge phase.
 - The B-tree path goes from sampling and sorting through run creation and merging to page construction and subtree linking. [Sample keys](loader/src/sample.rs) · [sorted runs](loader/src/runs.rs) · [merge](loader/src/merge.rs) · [build pages](loader/src/btbuild.rs) · [link subtrees](loader/src/link.rs)
+
+[pg_bulkload]: https://github.com/ossc-db/pg_bulkload
