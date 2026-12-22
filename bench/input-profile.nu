@@ -1,5 +1,7 @@
 # Prepare an instrumented COPY. Production sources and library repositories
 # are never patched. Build the copy with the existing docker/parallel/Dockerfile.
+use ./input-path-runtime.nu [allow-pg18-lint append-bench-nu-target]
+
 def replace-one [file: path, old: string, new: string] {
     let text = (open --raw $file)
     if (($text | split row $old | length) != 2) {
@@ -22,7 +24,11 @@ def main [source: path, destination: path, variant: string] {
         let p = ($source | path join $entry)
         if ($p | path exists) { cp -r $p $dest }
     }
-    for crate in [ring loader] {
+    # Both instrumented images must execute the same current measurement code.
+    for name in [case.nu seekzstd-prepare.nu seekzstd-probe.nu schema.sql copy.sql] {
+        cp (['bench' $name] | path join) ($dest | path join bench $name)
+    }
+    for crate in [ring loader spike] {
         mkdir ($dest | path join $crate)
         for name in [Cargo.toml build.rs src tests bench benches examples ppbl.control ppbl--0.11.0.sql] {
             let p = ($source | path join $crate $name)
@@ -33,7 +39,7 @@ def main [source: path, destination: path, variant: string] {
     # applied only inside the instrumented build context before those gates.
     let dockerfile = ($source | path join docker parallel Dockerfile)
     let dockerfile = if ($dockerfile | path exists) { $dockerfile } else { $source | path join parallel Dockerfile }
-    open --raw $dockerfile | str replace 'cargo fmt -p ppbl-ring -p ppbl --check &&' 'cargo fmt -p ppbl-ring -p ppbl && cargo fmt -p ppbl-ring -p ppbl --check &&' | save -f ($dest | path join input-profile.Dockerfile)
+    open --raw $dockerfile | str replace 'cargo fmt -p ppbl-ring -p ppbl --check &&' 'cargo fmt -p ppbl-ring -p ppbl && cargo fmt -p ppbl-ring -p ppbl --check &&' | allow-pg18-lint | append-bench-nu-target | save -f ($dest | path join input-profile.Dockerfile)
     cp bench/input-profile.rs ($dest | path join ring src input_profile.rs)
     let lib = ($dest | path join ring src lib.rs)
     'pub mod input_profile;' | save --append $lib

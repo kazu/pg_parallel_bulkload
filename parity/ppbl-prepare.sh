@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The PARITY_PREPARE_LOADER of bench/scale.sh and parity/integrity-run.sh for
+# The PARITY_PREPARE_LOADER of bench/scale.nu and parity/integrity-run.nu for
 # ppbl: before a candidate case the server function is ppbl_load, before a
 # baseline case pg_bulkload's own again, outside the timed command
 # (ppbl-loader.sh then skips its own swap, told by PPBL_LIBRARY_PREPARED).

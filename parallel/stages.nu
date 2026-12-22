@@ -1,5 +1,5 @@
-# The stage table of a parallel/scale.sh suite (candidate) against a
-# parallel/pgb-stages.sh suite (baseline), as notes/T5.md 10 lays it out;
+# The stage table of a parallel/scale.nu suite (candidate) against a
+# parallel/pgb-stages.nu suite (baseline), as notes/T5.md 10 lays it out;
 # argv: <scale suite dir> <pgb-stages dir> <out csv>
 use procstat.nu *
 

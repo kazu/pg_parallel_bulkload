@@ -5,8 +5,8 @@ def main [root: path] {
     let stages = if $combined { [preparation worker_start frame_input] } else { [preparation worker_start frame_input fields_receive] }
     mut runs = []
     mut threads = []
-    for bytes in ($config.sizes | split row ' ') {
-        for workers in ($config.workers | split row ' ') {
+    for bytes in ($config.sizes | split row --regex '\s+' | where $it != '') {
+        for workers in ($config.workers | split row --regex '\s+' | where $it != '') {
             for variant in [old new] {
                 for repeat in [1 2 3] {
                     let log = ($root | path join $"db-($bytes)-($variant)-($workers)-($repeat).log")

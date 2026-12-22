@@ -5,8 +5,10 @@ services:
     build:
       context: ../../tmp/input-profile-old
       dockerfile: input-profile.Dockerfile
+      target: bench_nu
   new:
     image: ppbl-input-profile-new:0
     build:
       context: ../../tmp/input-profile-new
       dockerfile: input-profile.Dockerfile
+      target: bench_nu

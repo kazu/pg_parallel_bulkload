@@ -3,3 +3,6 @@
 !vendor/pg_bulkload/
 !vendor/pg_bulkload/**
 vendor/pg_bulkload/.git
+!rust-toolchain.toml
+!docker/
+!docker/rustup.sh

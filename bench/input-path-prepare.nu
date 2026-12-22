@@ -1,4 +1,6 @@
 # Copy production input paths and add the scoped benchmark adapter.
+use ./input-path-runtime.nu [allow-pg18-lint append-bench-nu-target]
+
 def main [source: path, destination: path, variant: string] {
     if $variant not-in [old new] { error make {msg: 'variant must be old or new'} }
     let dest = ($destination | path expand)
@@ -10,7 +12,11 @@ def main [source: path, destination: path, variant: string] {
         let p = ($source | path join $entry)
         if ($p | path exists) { cp -r $p $dest }
     }
-    for crate in [ring loader] {
+    # Old source snapshots do not contain the current Nu measurement scripts.
+    for name in [input-path-case.nu input-path.sql seekzstd-prepare.nu] {
+        cp (['bench' $name] | path join) ($dest | path join bench $name)
+    }
+    for crate in [ring loader spike] {
         mkdir ($dest | path join $crate)
         for name in [Cargo.toml build.rs src tests bench benches examples ppbl.control ppbl--0.11.0.sql] {
             let p = ($source | path join $crate $name)
@@ -28,6 +34,8 @@ def main [source: path, destination: path, variant: string] {
         | str replace --all 'target=/build/target' 'id=ppbl-input-path-target,sharing=locked,target=/build/target'
         | str replace 'rustc -V && cargo -V &&' 'cargo clean -p ppbl-ring -p ppbl && rustc -V && cargo -V &&'
         | str replace 'cargo fmt -p ppbl-ring -p ppbl --check &&' 'cargo fmt -p ppbl-ring -p ppbl && cargo fmt -p ppbl-ring -p ppbl --check &&'
+        | allow-pg18-lint
+        | append-bench-nu-target
         | save -f ($dest | path join input-path.Dockerfile)
     let files = (glob ($dest | path join '**/*.rs') | append ($dest | path join Cargo.lock) | sort)
     ^sha256sum ...$files | save -f ($dest | path join input-path-source.sha256)

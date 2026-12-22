@@ -1,4 +1,4 @@
-//! parity/integrity-run.sh and its callers, run by bash as they are, with
+//! parity/integrity-run.nu and its callers, with
 //! `docker` faked by this binary: called through a symlink named `docker`, it
 //! plays the T4 container (the server function a load calls, and for an
 //! INCLUDE index load with WRITER=BUFFERED, pg_bulkload's server crash and
@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 
 const CONTAINER: &str = "fake-db";
-const PPBL_LOADER: &str = "/parity/ppbl-loader.sh";
+const PPBL_LOADER: &str = "/parity/ppbl-loader.nu";
 const SIGNAL_11: &str =
     "LOG:  client backend (PID 1) was terminated by signal 11: Segmentation fault";
 const HEADER: &str = "kind,writer,warm,role,exit,classification";
@@ -21,7 +21,7 @@ const REFUSED: &str = "ERROR: query failed: ERROR:  WRITER = BUFFERED cannot loa
 pg_bulkload's index build merges into its INCLUDE index \"actual_include\" (the index has a root page), \
 which can crash the server\nHINT:  WRITER = DIRECT loads the table.\n";
 
-/// The 16 runs of integrity-run.sh in its order: kind, writer, warm, role.
+/// The 16 runs of integrity-run.nu in its order: kind, writer, warm, role.
 fn runs() -> Vec<[&'static str; 4]> {
     let mut runs = Vec::new();
     for kind in ["ordinary", "include"] {
@@ -53,7 +53,7 @@ fn record(state: &Path, line: &str) {
     writeln!(calls, "{line}").unwrap();
 }
 
-/// `docker` as parallel/integrity.sh, parity/integrity-run.sh and
+/// `docker` as parallel/integrity.nu, parity/integrity-run.nu and
 /// parity/restart.sh call it; the container lives in files under
 /// $FAKE_DOCKER_STATE.
 fn run_fake_docker(args: &[String]) -> i32 {
@@ -99,7 +99,7 @@ fn run_fake_docker(args: &[String]) -> i32 {
 }
 
 /// `docker compose exec` into the container: parity/ppbl-prepare.sh, or one
-/// load of parity/integrity.sh, whose loader calls the server function then set.
+/// load of parity/integrity-case.nu, whose loader calls the server function then set.
 fn exec(state: &Path, mut call: &[&str]) -> i32 {
     let mut env = HashMap::new();
     while let ["-e", var, rest @ ..] = call {
@@ -121,7 +121,7 @@ fn exec(state: &Path, mut call: &[&str]) -> i32 {
             record(state, &format!("prepare {role}"));
             0
         }
-        ["db", "timeout", "45s", "bash", "/parity/integrity.sh", kind, writer, warm, role] => {
+        ["db", "timeout", "45s", "nu", "/parity/integrity-case.nu", kind, writer, warm, role] => {
             let swapped = *role == "candidate"
                 && env.get("PARITY_LOADER").map(String::as_str) == Some(PPBL_LOADER)
                 && env
@@ -168,9 +168,9 @@ impl Scratch {
         let scratch = Scratch { root };
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         for file in [
-            "parallel/integrity.sh",
-            "parity/integrity-run.sh",
-            "parity/classify-integrity.sh",
+            "parallel/integrity.nu",
+            "parity/integrity-run.nu",
+            "parity/classify-integrity.nu",
             "parity/restart.sh",
             "parity/allowlist.tsv",
         ] {
@@ -185,7 +185,12 @@ impl Scratch {
     }
 
     fn make_command(&self, script: &str, env: &[(&str, &str)]) -> Command {
-        let mut command = Command::new("bash");
+        let interpreter = if script.ends_with(".nu") {
+            "nu"
+        } else {
+            "bash"
+        };
+        let mut command = Command::new(interpreter);
         command.arg(script).current_dir(&self.root);
         for (name, _) in std::env::vars() {
             if name.starts_with("PARITY_") || name.starts_with("PPBL_") {
@@ -210,7 +215,7 @@ impl Scratch {
 
     fn classify(&self, args: [&str; 5], env: &[(&str, &str)]) -> (String, i32) {
         let output = self
-            .make_command("parity/classify-integrity.sh", env)
+            .make_command("parity/classify-integrity.nu", env)
             .args(args)
             .output()
             .unwrap();
@@ -240,7 +245,7 @@ impl Drop for Scratch {
 
 fn check_baselines_load_pg_bulkload() {
     let scratch = Scratch::new("prepare");
-    scratch.run("parallel/integrity.sh", &[]);
+    scratch.run("parallel/integrity.nu", &[]);
     let mut expected = Vec::new();
     for [kind, writer, warm, role] in runs() {
         let function = if role == "baseline" {
@@ -256,7 +261,7 @@ fn check_baselines_load_pg_bulkload() {
 
 fn check_no_prepare_without_hook() {
     let scratch = Scratch::new("no-hook");
-    scratch.run("parity/integrity-run.sh", &[]);
+    scratch.run("parity/integrity-run.nu", &[]);
     let expected: Vec<String> = runs()
         .into_iter()
         .map(|[kind, writer, warm, role]| format!("load {kind}-{writer}-{warm}-{role} pg_bulkload"))
@@ -296,7 +301,7 @@ fn check_baseline_index_failure() {
     assert_eq!(scratch.classify(args, &[]), expected);
 }
 
-/// A cold include load of ppbl as classify-integrity.sh sees it: what it
+/// A cold include load of ppbl as classify-integrity.nu sees it: what it
 /// exited with, its stderr, and its server log if the server stopped.
 struct Candidate<'a> {
     writer: &'a str,
@@ -313,7 +318,7 @@ const REFUSED_LOAD: Candidate = Candidate {
     server: None,
 };
 
-/// classify-integrity.sh on `candidate`, after a baseline whose results.csv
+/// classify-integrity.nu on `candidate`, after a baseline whose results.csv
 /// row ends in `baseline`.
 fn classify_candidate(name: &str, baseline: &str, candidate: Candidate) -> (String, i32) {
     let scratch = Scratch::new(name);
@@ -390,7 +395,7 @@ fn check_candidate_needs_buffered() {
 
 fn check_include_buffered_rows() {
     let scratch = Scratch::new("rows");
-    let status = scratch.run("parallel/integrity.sh", &[]);
+    let status = scratch.run("parallel/integrity.nu", &[]);
     let mut expected = vec![HEADER.to_string()];
     for [kind, writer, warm, role] in runs() {
         let outcome = match (kind, writer, role) {

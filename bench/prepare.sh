@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Untimed functional-gate setup. Benchmarks use prepare.nu for GNU time metadata.
 set -euo pipefail
 ulimit -v 4194304
 bytes=${INPUT_BYTES:-268435456}
@@ -15,7 +16,7 @@ for kind in csv toast duplicate fixed tbl sample; do
         continue
     fi
     rm -f "$path.ready"
-    /usr/bin/time -v /bench-data/generate "$kind" "$bytes" 1 \
+    /bench-data/generate "$kind" "$bytes" 1 \
         > "$path.data" 2> "$path.meta"
     # the same bytes as seek.zst for ppbl: 1 MiB frames cut at records (the
     # fixed kind's records are 921 bytes, tbl's end with "|\n"; bench/generate.c)

@@ -1,6 +1,19 @@
 use std/assert
+use ./input-path-run.nu case-matrix
 
 def main [] {
+    let matrix = (case-matrix {sizes: '32', workers: '8 1 2 4', affinity: null, old_image: old, new_image: new})
+    assert equal ($matrix | length) 32
+    assert equal ($matrix | first 2 | get path) ['32/old-8/verify' '32/new-8/verify']
+    assert equal ($matrix | where repeat == 2 | first 2 | get variant) [new old]
+    assert equal ($matrix | where verify | length) 8
+    assert equal ($matrix | where repeat != verify | length) 24
+    assert equal ($matrix | where variant == old | get affinity | uniq) [false]
+    assert equal ($matrix | where variant == new | get affinity | uniq) [true]
+    let override = (case-matrix {sizes: '32', workers: '1', affinity: 'false', old_image: old, new_image: new})
+    assert equal ($override | get affinity | uniq) [false]
+    let whitespace = (case-matrix {sizes: "32\t64", workers: "1\t2", affinity: null, old_image: old, new_image: new})
+    assert equal ($whitespace | length) 32
     let root = ($"tmp/input-path-test-(random uuid)" | path expand)
     mkdir $root
     "sizes=32\nworkers=1 2\n" | save -f ($root | path join config.txt)
@@ -62,11 +75,11 @@ def main [] {
     assert equal $parts.exit_code 0 $parts.stderr
     let totals = (open ($root | path join input-path-part-summary.csv) | where stage == parts_sum)
     assert equal ($totals | length) 4
-    assert equal $totals.seconds_median [0.033 0.039 0.033 0.039]
+    assert equal ($totals.seconds_median | each { into float }) [0.033 0.039 0.033 0.039]
     let input = open ($root | path join input-path-part-summary.csv) | where stage == frame_input
-    assert equal $input.cpu_percent_median [50.0 100.0 50.0 100.0]
-    assert equal $input.elapsed_seconds_median [0.01 0.005 0.01 0.005]
-    assert equal $totals.cpu_percent_median [50.0 69.64285714285714 50.0 69.64285714285714]
+    assert equal ($input.cpu_percent_median | each { into float }) [50.0 100.0 50.0 100.0]
+    assert equal ($input.elapsed_seconds_median | each { into float }) [0.01 0.005 0.01 0.005]
+    assert equal ($totals.cpu_percent_median | each { into float }) [50.0 69.64285714285714 50.0 69.64285714285714]
     "combined=true\n" | save --append ($root | path join config.txt)
     for log in (glob ($root | path join "db-*.log")) {
         let text = (open --raw $log | lines | where {|line| $line !~ ",fields_receive," } | str join (char nl))
@@ -75,10 +88,11 @@ def main [] {
     let combined = (^nu bench/input-path-parts.nu $root | complete)
     assert equal $combined.exit_code 0 $combined.stderr
     let totals = (open ($root | path join input-path-part-summary.csv) | where stage == parts_sum)
-    assert equal $totals.seconds_median [0.023 0.029 0.023 0.029]
+    assert equal ($totals.seconds_median | each { into float }) [0.023 0.029 0.023 0.029]
     assert equal (open ($root | path join input-path-part-summary.csv) | where stage == fields_receive | length) 0
     let missing = ($root | path join db-32-new-2-3.log)
-    open --raw $missing | lines | where $it !~ '302,302' | str join (char nl) | save -f $missing
+    let incomplete = (open --raw $missing | lines | where $it !~ '302,302' | str join (char nl))
+    $incomplete | save -f $missing
     assert not equal (^nu bench/input-path-parts.nu $root | complete).exit_code 0
     rm -r $root
     print 'matched input path: full matrix, output mismatch, failed case, missing/overlapping stage checks passed'

@@ -2,10 +2,10 @@ name: ppbl-sort-compare
 services:
   db:
     network_mode: none
-    image: ppbl-sort-compare:0
+    image: ${SORT_BENCH_IMAGE:-ppbl-sort-compare:0}
     build:
-      context: ../..
-      dockerfile: docker/parallel/sort-bench.Dockerfile
+      context: ${SORT_BENCH_CONTEXT:-../..}
+      dockerfile: ${SORT_BENCH_DOCKERFILE:-docker/parallel/sort-bench.Dockerfile}
     environment:
       POSTGRES_PASSWORD: sort-local-only
       PGDATA: /var/lib/postgresql/18/docker

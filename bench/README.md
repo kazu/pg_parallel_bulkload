@@ -1,11 +1,68 @@
 # T1 ベースライン計測
 
-CPU数別の比較は `bash bench/scale.sh`（Bash、Nushell共通）で実行する。Docker Compose、GNU time、timeoutが必要。T1の生成器・入力・ケース本体を使い、細い表・TOAST・多数の索引を1/2/4/8/16 CPUで各3回比較する。`PARITY_LOADER`はコンテナ内の候補CLIの絶対パスで、デフォルトは元のpg_bulkload。並列度のフラグは`PARITY_WORKERS_FLAG`で指定する。実CPU上限とローダ設定、倍率、劣化なし判定を`tmp/t2-results/bench/scale-<UTC日時>/`に保存する。詳細は[同等性検証の使い方](../parity/README.md)。
+## 現行の計測入口
+
+計測の制御、原票の整理、集計は Nushell の入口から実行する。Docker の準備とビルドには既存のセットアップ手順を使う。各入口は実行したケース、終了状態、ログ、CPU・I/O 原票を結果ディレクトリへ保存する。
+
+| 対象 | 従来の入口 | 現行の入口 |
+|---|---|---|
+| 全体ケース | `bench/run.sh` | `bench/run.nu` |
+| 入力生成の計時 | `bench/prepare.sh` | `bench/prepare.nu` |
+| CPU 数別ケース | `bench/scale.sh` | `bench/scale.nu` |
+| プロファイル | `bench/profile.sh` | `bench/profile.nu` |
+| 入力経路の比較 | `bench/input-path-run.sh` | `bench/input-path-run.nu` |
+| 入力区間の準備 | `bench/input-profile.nu` | `bench/input-profile.nu` |
+| seekable Zstandard | `bench/seekzstd.sh` | `bench/seekzstd.nu` |
+| 並列ロード全体 | `parallel/run.sh` | `parallel/run.nu` |
+| 並列 CPU 数別 | `parallel/scale.sh` | `parallel/scale.nu` |
+| マージの並列度 | `parallel/merge-scale.sh` | `parallel/merge-scale.nu` |
+| 元ローダの段別計測 | `parallel/pgb-stages.sh` | `parallel/pgb-stages.nu` |
+| 索引ソートの比較 | `parallel/sort-compare-run.sh` | `parallel/sort-compare-run.nu` |
+| 整合性の計測 | `parallel/integrity.sh` | `parallel/integrity.nu` |
+| 同等性の全体実行 | `parity/run.sh` | `parity/run.nu` |
+| 回帰 SQL の計時 | `parity/regression.sh` | `parity/regression.nu`（準備は `regression-setup.sh`） |
+| 同等性の整合性実行 | `parity/integrity-run.sh` | `parity/integrity-run.nu` |
+| 整合性の個別ケース・判定 | `parity/integrity.sh` の内部処理 | `parity/integrity-case.nu`・`parity/classify-integrity.nu`（内部入口） |
+
+`bench/prepare.nu` は入力生成を GNU time で計測して `.meta` を保存する正式な準備入口。残る `bench/prepare.sh` は機能回帰向けの無計時準備に限る。旧計測用 `.sh` の名前は対応する過去記録を示し、現行の計測は `.nu` を使う。
+
+## PostgreSQL 18 基準の手順
+
+CPU数別の比較は `nu bench/scale.nu` で実行する。Docker Compose、GNU time、timeoutが必要。T1の生成器・入力・ケース本体を使い、細い表・TOAST・多数の索引を1/2/4/8/16 CPUで各3回比較する。`PARITY_LOADER`はコンテナ内の候補CLIの絶対パスで、デフォルトは元のpg_bulkload。並列度のフラグは`PARITY_WORKERS_FLAG`で指定する。実CPU上限とローダ設定、倍率、劣化なし判定を`tmp/t2-results/bench/scale-<UTC日時>/`に保存する。詳細は[同等性検証の使い方](../parity/README.md)。
 
 未変更の pg_bulkload `798e0f2131b798b7a2ed28cf44a38620bd0cac28` を PostgreSQL 18 の専用 Docker Compose 環境で計測する。ホストの PostgreSQL は使わない。
 
+PG18 Rust ppbl と同じ PG18 の pg_bulkload を比較する `parallel/scale.nu` と `parallel/merge-scale.nu` は、`940ca5ff` から作った両 CLI 入りの image を指定する。`docker/parallel/legacy-pg18-nu-compose.yaml` は元 image に固定版 Nu、現行 `.nu` 入口、無計時の `bench/prepare.sh` を重ねる。他の PG18 セットアップ用 `.sh` は元 image のまま保持する。事前に `docker/parallel/Dockerfile` の `bench_nu_download` stage を `ppbl-bench-nu-runtime:0.118.0` として用意する。次の設定は Nu で計測し、scale の parity bind mount を省いて image 内の入口を使う。
+
+PG19 製品 image に upstream pg_bulkload は含まれない。PG18 の両ローダ比較と整合性確認にはこの専用 Compose を使う。
+
+```nu
+$env.PPBL_PG18_IMAGE = '<940ca5ff から作った PG18 Rust/pg_bulkload image>'
+$env.PARITY_COMPOSE = 'docker/parallel/legacy-pg18-nu-compose.yaml'
+$env.PARITY_SCALE_COMPOSE = ''
+$env.PARITY_PROJECT = 'ppbl-050-pg18-scale'
+nu parallel/scale.nu
+$env.PARITY_PROJECT = 'ppbl-050-pg18-merge'
+nu parallel/merge-scale.nu 16 16 0 1 2 4 8
+$env.PARITY_PROJECT = 'ppbl-050-pg18-integrity'
+$env.PARITY_RESULTS = 'tmp/t4-results/pg18-integrity'
+nu parallel/integrity.nu
+$env.PPBL_GATE_COMPOSE = 'docker/parallel/legacy-pg18-nu-compose.yaml'
+$env.PPBL_GATE_PROJECT = 'ppbl-050-pg18-gate'
+nu parallel/run.nu
+```
+
+`parallel/integrity.nu` は `PARITY_COMPOSE`・`PARITY_PROJECT`・`PARITY_RESULTS` を使う。`parallel/run.nu` と、その中から既定で呼ぶ `parallel/whole_load.nu` は `PPBL_GATE_COMPOSE`・`PPBL_GATE_PROJECT` を共有する。機能ゲートだけを実行する場合は `RUN_BENCH=0` を設定する。
+
+索引ソート比較は旧 PG18 worktree を source context に指定する。現行の `docker/parallel/sort-bench.Dockerfile` が PG18 用補助をビルドし、専用 image `ppbl-sort-compare:pg18-nu` を作る。最初に直列、続いて8 backendを測る。旧 source のテスト補助に必要な Clippy の field lint だけを許可している。
+
+```nu
+nu parallel/sort-compare-run.nu --pg18-context ../050-rust-pg18
+nu parallel/sort-compare-run.nu --parallel --pg18-context ../050-rust-pg18
+```
+
 ```sh
-bash bench/run.sh
+nu bench/run.nu
 ```
 
 全体の期限は600秒。570秒で計測を打ち切り、残りの時間で専用コンテナを停止して結果を保存する。期限停止は成功扱いにしない。出力先は `tmp/t1-results/compact-<UTC日時>/`。`run.status` の終了コードと全体の実行秒数を確認する。旧8 GiB計測の `ppbl-t1` と、新しい `ppbl-t1-compact` は別のComposeプロジェクト・volumeを使う。
@@ -31,7 +88,7 @@ bash bench/run.sh
 
 ## CPU上限ごとに元ローダと候補を比較する
 
-`bench/scale.sh` は細い表・TOAST・多数索引を、1/2/4/8/16 CPUの上限で各3回、元ローダと候補の順番を交互にして測る。候補のCLIは `PARITY_LOADER` で指定する。未指定なら両者は同じCLIを指す。ビルド用Dockerfileは `BENCH_DOCKERFILE` で切り替えられる。
+`bench/scale.nu` は細い表・TOAST・多数索引を、1/2/4/8/16 CPUの上限で各3回、元ローダと候補の順番を交互にして測る。候補のCLIは `PARITY_LOADER` で指定する。未指定なら両者は同じCLIを指す。ビルド用Dockerfileは `BENCH_DOCKERFILE` で切り替えられる。
 
 同じDBで実装を選び直す必要がある場合は、コンテナ内の準備コマンドを `PARITY_PREPARE_LOADER` で指定できる。各計測の前に `baseline` または `candidate` を1引数として呼び、成功した後だけローダを計測する。設定時には `PPBL_LIBRARY_PREPARED=1` をローダへ渡し、版の選択を計測中に繰り返さない。未指定時の計測手順は変えない。
 
@@ -39,8 +96,8 @@ T3の二つの共有ライブラリを比較する設定は、`vendor/pg_bulkloa
 
 ## seek.zst 入力経路の区間計測
 
-`bench/seekzstd.sh` は既存の `tmp/task008-final/run.sh` を追跡対象へ移したもの。
-`bench/case.sh indexes direct 0` をそのまま呼ぶ。非圧縮256 MiB・1 GiB・4 GiB、
+`bench/seekzstd.nu` は既存の `tmp/task008-final/run.sh` にあった計測項目を引き継ぐ。
+`bench/case.nu` の indexes・DIRECT・空表ケースを呼ぶ。非圧縮256 MiB・1 GiB・4 GiB、
 固定シード20261016、1 MiB目標フレーム、6索引、EXTENT_BLOCKS=128、メモリ38 GiB、
 CPU集合0–15と1/2/4/8/16 CPUのquotaを維持する。8コアを先に測り、16は参考値。
 旧新各3回、pg_bulkload plain/FIFOは各サイズで各1回だけ測る。
@@ -62,7 +119,7 @@ nu bench/input-profile.nu . tmp/input-profile-new new
 docker compose -f docker/bench/input-profile-compose.yaml build old new
 BENCH_OLD_IMAGE=ppbl-input-profile-old:0 \
 BENCH_NEW_IMAGE=ppbl-input-profile-new:0 BENCH_INPUT_PROFILE=1 \
-bash bench/seekzstd.sh
+nu bench/seekzstd.nu
 ```
 
 コピー先が存在する場合は加工を拒否する。生成したDockerfileも既存のビルド・clippy・Rustテストを維持する。
@@ -98,10 +155,11 @@ CPU使用率は `cpu_seconds / summed_wall_seconds × 100` で、1スレッド�
 
 ## 同じ入口・出口で比較する入力ベンチ
 
-`bench/input-path-run.sh` は入力開始から全担当レコードのCSVフィールド位置が揃うまでを
+`bench/input-path-run.nu` は入力開始から全担当レコードのCSVフィールド位置が揃うまでを
 旧新で比較する。型変換、ヒープ配置、索引構築は実行しない。
-既定は展開状態256MiB、8・1・2・4ワーカー、各3回。既存ベンチと同じ生成データ、
-1MiBフレーム、キャッシュ退避、CPU上限、コンテナ設定を使用する。
+既定は展開状態256MiB、8・1・2・4ワーカー、各3回。新 source の4列生成器で作った
+同じ入力 volume を旧新で読む。生成器も結果の原票へ保存する。1MiBフレーム、
+キャッシュ退避、CPU上限、コンテナ設定は既存ベンチと揃える。
 
 | 区間 | 共通の入口と出口 |
 |---|---|
@@ -110,7 +168,7 @@ CPU使用率は `cpu_seconds / summed_wall_seconds × 100` で、1スレッド�
 | total | 上記二つを含む連続した時間 |
 
 後半には旧側の末尾件数取得、ワーカー起動、各ワーカーのopenと読み込みを含む。
-旧側は実装の`walk_first`と`next_record`、
+旧側は実装の`walk`と`next_record`、
 新側は実装の`Reader::walk`と`split_record_to`を通す。
 フィールド配列は両方ともワーカー内で再利用する。
 新側は親で件数情報を取得した後、各処理ワーカーがseekzstdsepを1回openし、担当frameを直接読む。
@@ -131,10 +189,17 @@ CPU使用率は各区間のコンテナcgroup CPU時間差分を同じ経過時�
 小さい入力では初期化費用が大きく、後段のソート・索引構築も含まないため、
 全体ロードの性能倍率とは区別する。
 
-準備は`nu bench/input-path-prepare.nu SOURCE tmp/input-path-old old`と
-`nu bench/input-path-prepare.nu . tmp/input-path-new new`でコピーを作り、
-`docker compose -f docker/bench/input-path-compose.yaml build`で両イメージをビルドする。
-`SOURCE`には比較する旧実装の保存済みツリーを指定する。製品ソースや外部ライブラリは変更しない。
+入力経路の旧新は同じ PG18 `940ca5ff` の source を使い、adapter だけを切り替える。準備とビルドは次のとおり。`ppbl-t1:0` は事前に用意する。
+
+```nu
+git worktree add --detach tmp/input-path-src-old d03109bcad0821bd7661d5de443248f558827e4c
+git worktree add --detach tmp/input-path-src-new d7bae3e3d9c969646c92f8cacd487862ce0d1e03
+nu bench/input-path-prepare.nu tmp/input-path-src-old tmp/input-path-old old
+nu bench/input-path-prepare.nu tmp/input-path-src-new tmp/input-path-new new
+docker compose -f docker/bench/input-path-compose.yaml build old new
+```
+
+旧版は末尾レコード数を読む `read_record_count` が残る `d03109bc`、新版は seekzstdsep の reader を処理ワーカーが直接使う `d7bae3e3`。両方とも PG18 と `ppbl-t1:0` を使う。準備スクリプトは旧 Dockerfile に固定版 Nu と `/bench` を加える。`940ca5ff` や PG19 の現行ツリーへ一方の adapter だけを載せると当時の API と実装が一致しない。入力経路の区間計測 `input-profile.nu` は別の歴史的計測として保持する。製品ソースや外部ライブラリは変更しない。
 
 `input-path-part-summary.csv`には後半の4区間を記録する。BENCH_COMBINED=falseが既定で、
 ③読み込みと④フィールド分割をフレーム単位で個別に計測する。比較元も同じ計測器でビルドする。

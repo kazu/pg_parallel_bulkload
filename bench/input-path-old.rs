@@ -26,8 +26,8 @@ fn consume(reader: &mut FrameReader, h: &Header, worker: usize) -> Report {
     let mut fields = Vec::with_capacity(4);
     let fmt = bench::format();
     let mut bytes = Vec::with_capacity(reader.table().max_frame_bytes() as usize + 1);
-    reader.walk_first(reader.table().share(worker, h.workers), h.per_frame, 0, || false,
-        &mut bytes, None, |_, first_record, bytes| {
+    reader.walk(reader.table().share(worker, h.workers), h.per_frame, 0, || false,
+        &mut bytes, |_, first_record, bytes| {
             let len = bytes.len();
             bytes.push(0);
             bench::scan(&fmt, first_record, bytes, len, std::iter::empty(), h.verify, &mut result, &mut fields);

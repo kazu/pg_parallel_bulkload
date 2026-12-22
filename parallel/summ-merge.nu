@@ -1,4 +1,4 @@
-# A merge-scale.sh suite (one CPU budget, the indexes table, 3 repeats):
+# A merge-scale.nu suite (one CPU budget, the indexes table, 3 repeats):
 # per repeat the baseline's wall clock and, per MERGE_WORKERS value, the
 # candidate's wall clock and stage line.  argv: <suite dir> <stage> <m>...
 use procstat.nu *

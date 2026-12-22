@@ -3,11 +3,11 @@ def main [root: path, --verify-only, --size: string] {
     let config = (open --raw ($root | path join config.txt) | lines | parse '{key}={value}' | transpose -r -d)
     mut verified = []
     mut measured = []
-    let sizes = ($config.sizes | split row ' ')
+    let sizes = ($config.sizes | split row --regex '\s+' | where $it != '')
     if $size != null and $size not-in $sizes { error make {msg: 'size is not in config'} }
     for bytes in (if $size == null { $sizes } else { [$size] }) {
         let meta = (open --raw ($root | path join $"input-($bytes).txt") | lines | parse 'rows={rows} bytes={bytes} seed={seed}' | first)
-        for workers in ($config.workers | split row ' ') {
+        for workers in ($config.workers | split row --regex '\s+' | where $it != '') {
             for variant in [old new] {
                 let passes = (if $verify_only { [verify] } else { [verify 1 2 3] })
                 for pass in $passes {

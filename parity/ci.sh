@@ -16,9 +16,12 @@ run() {
     return 0
 }
 run 'Bash syntax' bash -c 'for source in parity/*.sh parity/tests/*.sh bench/*.sh parallel/*.sh parity/tests/make vendor/pg_bulkload/tests/library/*.sh; do [[ -f $source ]] || continue; bash -n "$source" || exit; done'
+run 'Nushell syntax' nu -c 'let scripts = (glob "bench/*.nu" | append (glob "parallel/*.nu") | append (glob "parity/*.nu")); for script in $scripts { if not (nu-check $script) { error make {msg: $"Nushell parse failed: ($script)"} } }'
 run 'Parity Compose configuration' docker compose -f docker/parity/compose.yaml config --quiet
 run 'Benchmark Compose configuration' docker compose -f docker/bench/compose.yaml config --quiet
 run 'Parallel Compose configuration' docker compose -f docker/parallel/compose.yaml config --quiet
+run 'PG18 legacy benchmark Compose configuration' env PPBL_PG18_IMAGE=ppbl-ci-pg18:940ca5ff docker compose -f docker/parallel/legacy-pg18-nu-compose.yaml config --quiet
+run 'PG18 sort benchmark Compose configuration' docker compose -f docker/parallel/sort-bench-compose.yaml config --quiet
 run 'Debian package Compose configuration' docker compose -f docker/package/compose.yaml config --quiet
 run 'Committed whitespace' git diff --check "${BASE_REF:-HEAD}" HEAD
 run 'Working tree whitespace' git diff --check

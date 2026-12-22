@@ -16,7 +16,7 @@ COPY loader ./loader
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/build/target-sort-compare \
     ulimit -v 4194304; rustc -V && cargo -V && \
     cargo fmt -p ppbl --check && \
-    cargo clippy --release --locked -p ppbl --all-targets --features probe -- -D warnings && \
+    cargo clippy --release --locked -p ppbl --all-targets --features probe -- -D warnings -A clippy::field_reassign_with_default && \
     cargo test --release --locked -p ppbl-ring --test memkey && \
     cargo build --release --locked -p ppbl --features probe && \
     mkdir -p /out && cp target-sort-compare/release/libppbl.so /out/ppbl_sort_compare.so

@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
+# Retained for functional regression entrypoints; measured loads use ppbl-loader.nu.
 # PARITY_LOADER candidate: pg_bulkload's own CLI, with the server function it
 # calls, pgbulkload.pg_bulkload(text[]), replaced by ppbl_load in the target
 # database for the load and put back afterwards, so a baseline run in the same
 # database still measures pg_bulkload.  The CLI, its control files and its
 # output stay the same, so the regression harness compares ppbl against
 # pg_bulkload's expected output.  PPBL_LIBRARY_PREPARED=1 (the
-# PARITY_PREPARE_LOADER of bench/scale.sh or parity/integrity-run.sh did the
+# PARITY_PREPARE_LOADER of bench/scale.nu or parity/integrity-run.nu did the
 # swap outside the timed command) skips both.
 set -euo pipefail
 ulimit -v 4194304
@@ -25,7 +26,7 @@ swap() {
         exit 1
     fi
 }
-# the bench's CPU budget (bench/scale.sh) becomes the load's parallelism
+# the bench's CPU budget (bench/scale.nu) becomes the load's parallelism
 if [[ -n ${PARITY_WORKERS:-} && -z ${PARITY_WORKERS_FLAG:-} ]]; then
     args+=(-o "PARALLEL_WORKERS=$PARITY_WORKERS")
 fi

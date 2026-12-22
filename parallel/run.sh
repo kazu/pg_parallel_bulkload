@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # Build the loader image from vendor/pg_bulkload, add our module from loader/,
-# start the T4 container, run the load-worker probe and the stage benches.
-# Output lands in tmp/t4-results/{probe,bench}/.
+# start the T4 container and run the functional probes. The full gate and
+# whole-load measurement are started by parallel/run.nu.
+# Output lands in tmp/t4-results/probe/.
 set -euo pipefail
 ulimit -v 4194304
 cd "$(dirname "$0")/.."
 # PPBL_GATE_PROJECT and PPBL_GATE_IMAGE (docker/parallel/compose.yaml) keep a second
 # checkout's gate off the default project's container, volumes and image tag;
 # PPBL_GATE_OVERRIDE adds a compose file (e.g. network_mode: none)
-compose=(docker compose -p "${PPBL_GATE_PROJECT:-ppbl-t4}" -f docker/parallel/compose.yaml
+compose=(docker compose -p "${PPBL_GATE_PROJECT:-ppbl-t4}" -f "${PPBL_GATE_COMPOSE:-docker/parallel/compose.yaml}"
     ${PPBL_GATE_OVERRIDE:+-f "$PPBL_GATE_OVERRIDE"})
 destination=tmp/t4-results
 mkdir -p "$destination/probe" "$destination/bench"
@@ -16,7 +17,9 @@ finish() {
     local status=$?
     trap - EXIT
     "${compose[@]}" logs --no-color db > "$destination/probe/db.log" 2>&1 || true
-    "${compose[@]}" stop -t 5 db
+    if [[ ${PPBL_GATE_KEEP_RUNNING:-0} != 1 ]]; then
+        "${compose[@]}" stop -t 5 db
+    fi
     exit "$status"
 }
 trap finish EXIT
@@ -129,8 +132,3 @@ cat "$destination/probe/truncate_rollback.log"
 "${compose[@]}" exec -T -u postgres db timeout 120s psql -X -v ON_ERROR_STOP=1 -d postgres \
     -f /opt/ppbl/loader/tests/snapshot_visibility.sql > "$destination/probe/snapshot_visibility.log" 2>&1
 cat "$destination/probe/snapshot_visibility.log"
-if [[ ${RUN_BENCH:-1} == 1 ]]; then
-    "${compose[@]}" exec -T -u postgres db timeout 900s psql -X -v ON_ERROR_STOP=1 -d postgres \
-        -f /opt/ppbl/loader/bench/whole_load.sql > "$destination/bench/whole_load.log" 2>&1
-    cat "$destination/bench/whole_load.log"
-fi

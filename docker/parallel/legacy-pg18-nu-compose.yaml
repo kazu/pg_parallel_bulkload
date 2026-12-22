@@ -1,0 +1,21 @@
+name: ppbl-050-pg18-nu
+services:
+  db:
+    extends:
+      file: compose.yaml
+      service: db
+    # Supply an image built from the 940ca5ff PG18 Rust tree, including pg_bulkload.
+    image: ${PPBL_PG18_NU_IMAGE:-ppbl-050-pg18-nu:940ca5ff}
+    build:
+      context: ../..
+      dockerfile: docker/bench/legacy-pg18-nu.Dockerfile
+      args:
+        BASE_IMAGE: ${PPBL_PG18_IMAGE:?set PPBL_PG18_IMAGE to the 940ca5ff PG18 Rust image}
+        NU_RUNTIME_IMAGE: ${PPBL_NU_RUNTIME_IMAGE:-ppbl-bench-nu-runtime:0.118.0}
+        PPBL_BASE_IMAGE: postgres:18.6-bookworm
+    environment:
+      PGDATA: /var/lib/postgresql/18/docker
+volumes:
+  data:
+  inputs:
+  results:
