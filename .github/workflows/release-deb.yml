@@ -4,20 +4,36 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag (vX.Y.Z)
+        required: true
+        type: string
 
 concurrency:
-  group: release-deb-${{ github.ref }}
+  group: release-deb-${{ github.event.inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
   build:
-    if: github.ref_name != 'v0.8.0'
+    if: (github.event.inputs.tag || github.ref_name) != 'v0.8.0'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+    env:
+      RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
     steps:
+      - name: Validate release tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          ulimit -v 4194304
+          [[ $RELEASE_TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+
       - uses: actions/checkout@v4
         with:
+          ref: refs/tags/${{ github.event.inputs.tag || github.ref_name }}
           persist-credentials: false
 
       - name: Check tag and source version
@@ -25,12 +41,14 @@ jobs:
         run: |
           set -euo pipefail
           ulimit -v 4194304
-          [[ $GITHUB_REF_NAME =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          test "$GITHUB_REF" = "refs/tags/$GITHUB_REF_NAME"
-          event_commit=$(git rev-parse "$GITHUB_SHA^{commit}")
-          test "$(git rev-parse HEAD)" = "$event_commit"
-          test "$(git rev-parse "$GITHUB_REF_NAME^{commit}")" = "$event_commit"
-          version=${GITHUB_REF_NAME#v}
+          git show-ref --verify --quiet "refs/tags/$RELEASE_TAG"
+          tag_commit=$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")
+          test "$(git rev-parse HEAD)" = "$tag_commit"
+          if [[ $GITHUB_EVENT_NAME == push ]]; then
+            test "$GITHUB_REF" = "refs/tags/$RELEASE_TAG"
+            test "$(git rev-parse "$GITHUB_SHA^{commit}")" = "$tag_commit"
+          fi
+          version=${RELEASE_TAG#v}
           package_version=$(dpkg-parsechangelog -S Version)
           test "${package_version%-*}" = "$version"
           grep -qx "version = \"$version\"" loader/Cargo.toml
@@ -96,6 +114,8 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+    env:
+      RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -110,8 +130,10 @@ jobs:
         run: |
           set -euo pipefail
           ulimit -v 4194304
-          [[ $GITHUB_REF_NAME =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          test "$GITHUB_REF" = "refs/tags/$GITHUB_REF_NAME"
+          [[ $RELEASE_TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ $GITHUB_EVENT_NAME == push ]]; then
+            test "$GITHUB_REF" = "refs/tags/$RELEASE_TAG"
+          fi
           cd dist
           sha256sum --check SHA256SUMS
           shopt -s nullglob
@@ -119,19 +141,19 @@ jobs:
           test "${#packages[@]}" -eq 1
           test "$(dpkg-deb --field "${packages[0]}" Package)" = postgresql-19-pg-parallel-bulkload
           package_version=$(dpkg-deb --field "${packages[0]}" Version)
-          test "${package_version%-*}" = "${GITHUB_REF_NAME#v}"
+          test "${package_version%-*}" = "${RELEASE_TAG#v}"
           test "$(dpkg-deb --field "${packages[0]}" Architecture)" = amd64
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            assets=$(gh release view "$GITHUB_REF_NAME" --json assets --template '{{range .assets}}{{.name}}{{"\n"}}{{end}}')
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            assets=$(gh release view "$RELEASE_TAG" --json assets --template '{{range .assets}}{{.name}}{{"\n"}}{{end}}')
             existing=$(mktemp -d)
             for asset in "${packages[0]}" SHA256SUMS; do
               if grep -Fxq "$asset" <<< "$assets"; then
-                gh release download "$GITHUB_REF_NAME" --pattern "$asset" --dir "$existing"
+                gh release download "$RELEASE_TAG" --pattern "$asset" --dir "$existing"
                 cmp -- "$asset" "$existing/$asset"
               else
-                gh release upload "$GITHUB_REF_NAME" "$asset"
+                gh release upload "$RELEASE_TAG" "$asset"
               fi
             done
           else
-            gh release create "$GITHUB_REF_NAME" "${packages[0]}" SHA256SUMS --verify-tag --title "$GITHUB_REF_NAME" --notes 'PostgreSQL 19 Debian package.'
+            gh release create "$RELEASE_TAG" "${packages[0]}" SHA256SUMS --verify-tag --title "$RELEASE_TAG" --notes 'PostgreSQL 19 Debian package.'
           fi
