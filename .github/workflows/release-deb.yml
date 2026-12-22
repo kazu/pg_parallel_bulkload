@@ -1,0 +1,137 @@
+name: Release PostgreSQL 19 Deb
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+concurrency:
+  group: release-deb-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref_name != 'v0.8.0'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check tag and source version
+        shell: bash
+        run: |
+          set -euo pipefail
+          ulimit -v 4194304
+          [[ $GITHUB_REF_NAME =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$GITHUB_REF" = "refs/tags/$GITHUB_REF_NAME"
+          event_commit=$(git rev-parse "$GITHUB_SHA^{commit}")
+          test "$(git rev-parse HEAD)" = "$event_commit"
+          test "$(git rev-parse "$GITHUB_REF_NAME^{commit}")" = "$event_commit"
+          version=${GITHUB_REF_NAME#v}
+          package_version=$(dpkg-parsechangelog -S Version)
+          test "${package_version%-*}" = "$version"
+          grep -qx "version = \"$version\"" loader/Cargo.toml
+          grep -qx "default_version = '$version'" loader/ppbl.control
+
+      - name: Build Deb
+        shell: bash
+        run: |
+          set -euo pipefail
+          ulimit -v 4194304
+          make deb
+
+      - name: Smoke test installed Deb
+        shell: bash
+        env:
+          PPBL_PACKAGE_PROJECT: ppbl-release-pg19
+        run: |
+          set -euo pipefail
+          ulimit -v 4194304
+          docker compose -p "$PPBL_PACKAGE_PROJECT" -f docker/package/compose.yaml up --build -d --wait smoke
+          shopt -s nullglob
+          packages=(target/deb/*.deb)
+          test "${#packages[@]}" -eq 1
+          smoke_package=$(mktemp)
+          trap 'rm -f "$smoke_package"' EXIT
+          docker compose -p "$PPBL_PACKAGE_PROJECT" -f docker/package/compose.yaml \
+            exec -T smoke cat "/tmp/$(basename "${packages[0]}")" > "$smoke_package"
+          cmp -- "${packages[0]}" "$smoke_package"
+          bash docker/package/check-smoke.sh
+
+      - name: Stop smoke database
+        if: always()
+        shell: bash
+        env:
+          PPBL_PACKAGE_PROJECT: ppbl-release-pg19
+        run: docker compose -p "$PPBL_PACKAGE_PROJECT" -f docker/package/compose.yaml down --volumes
+
+      - name: Verify Deb metadata and checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          ulimit -v 4194304
+          shopt -s nullglob
+          packages=(target/deb/*.deb)
+          test "${#packages[@]}" -eq 1
+          package="${packages[0]}"
+          test "$(dpkg-deb --field "$package" Package)" = postgresql-19-pg-parallel-bulkload
+          test "$(dpkg-deb --field "$package" Version)" = "$(dpkg-parsechangelog -S Version)"
+          test "$(dpkg-deb --field "$package" Architecture)" = amd64
+          cd target/deb
+          sha256sum -- *.deb > SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pg19-deb-amd64
+          path: |
+            target/deb/*.deb
+            target/deb/SHA256SUMS
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: pg19-deb-amd64
+          path: dist
+
+      - name: Publish verified Deb
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          ulimit -v 4194304
+          [[ $GITHUB_REF_NAME =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$GITHUB_REF" = "refs/tags/$GITHUB_REF_NAME"
+          cd dist
+          sha256sum --check SHA256SUMS
+          shopt -s nullglob
+          packages=(*.deb)
+          test "${#packages[@]}" -eq 1
+          test "$(dpkg-deb --field "${packages[0]}" Package)" = postgresql-19-pg-parallel-bulkload
+          package_version=$(dpkg-deb --field "${packages[0]}" Version)
+          test "${package_version%-*}" = "${GITHUB_REF_NAME#v}"
+          test "$(dpkg-deb --field "${packages[0]}" Architecture)" = amd64
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            assets=$(gh release view "$GITHUB_REF_NAME" --json assets --template '{{range .assets}}{{.name}}{{"\n"}}{{end}}')
+            existing=$(mktemp -d)
+            for asset in "${packages[0]}" SHA256SUMS; do
+              if grep -Fxq "$asset" <<< "$assets"; then
+                gh release download "$GITHUB_REF_NAME" --pattern "$asset" --dir "$existing"
+                cmp -- "$asset" "$existing/$asset"
+              else
+                gh release upload "$GITHUB_REF_NAME" "$asset"
+              fi
+            done
+          else
+            gh release create "$GITHUB_REF_NAME" "${packages[0]}" SHA256SUMS --verify-tag --title "$GITHUB_REF_NAME" --notes 'PostgreSQL 19 Debian package.'
+          fi
