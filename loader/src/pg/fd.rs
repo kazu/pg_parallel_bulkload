@@ -100,7 +100,61 @@ pub fn close_transient(fd: Fd) {
     unsafe { pg_sys::CloseTransientFile(fd.0) };
 }
 
+/// `CloseTransientFile` with its close error returned to the caller.
+pub fn close_transient_checked(fd: Fd) -> Result<(), i32> {
+    // SAFETY: a descriptor open_transient returned.
+    if unsafe { pg_sys::CloseTransientFile(fd.0) } == 0 {
+        Ok(())
+    } else {
+        Err(last_errno())
+    }
+}
+
 impl Fd {
+    /// A POSIX whole-file record lock, including remote NFS access.
+    pub fn lock_exclusive(self) -> Result<(), i32> {
+        let mut lock = libc::flock {
+            l_type: libc::F_WRLCK as i16,
+            l_whence: libc::SEEK_SET as i16,
+            l_start: 0,
+            l_len: 0,
+            l_pid: 0,
+        };
+        // SAFETY: a live descriptor and a writable lock description.
+        if unsafe { libc::fcntl(self.0, libc::F_SETLKW, &mut lock) } == 0 {
+            Ok(())
+        } else {
+            Err(last_errno())
+        }
+    }
+
+    /// Release the POSIX whole-file record lock.
+    pub fn unlock(self) -> Result<(), i32> {
+        let mut lock = libc::flock {
+            l_type: libc::F_UNLCK as i16,
+            l_whence: libc::SEEK_SET as i16,
+            l_start: 0,
+            l_len: 0,
+            l_pid: 0,
+        };
+        // SAFETY: a live descriptor and a writable lock description.
+        if unsafe { libc::fcntl(self.0, libc::F_SETLK, &mut lock) } == 0 {
+            Ok(())
+        } else {
+            Err(last_errno())
+        }
+    }
+
+    /// `lseek(fd, 0, SEEK_END)`, including the error for nonseekable files.
+    pub fn seek_end(self) -> Result<(), i32> {
+        // SAFETY: a live descriptor.
+        if unsafe { libc::lseek(self.0, 0, libc::SEEK_END) } >= 0 {
+            Ok(())
+        } else {
+            Err(last_errno())
+        }
+    }
+
     /// `pwrite` until the whole buffer is written.
     pub fn pwrite_all(self, mut buf: &[u8], mut offset: u64) -> Result<(), i32> {
         while !buf.is_empty() {
@@ -122,12 +176,27 @@ impl Fd {
         Ok(())
     }
 
-    /// `write` of the whole buffer in one call, as the C code checks it.
+    /// `write` of the whole buffer in one call, preserving the older caller's
+    /// errno even when a short positive write leaves it unchanged.
     pub fn write_once(self, buf: &[u8]) -> Result<(), i32> {
         // SAFETY: `buf` is readable for its length.
         let n = unsafe { libc::write(self.0, buf.as_ptr().cast(), buf.len()) };
         if n == buf.len() as isize {
             Ok(())
+        } else {
+            Err(last_errno())
+        }
+    }
+
+    /// One-call write for new sinks: a short positive write has no errno, so
+    /// report EIO instead of the previous syscall's stale errno.
+    pub fn write_once_eio(self, buf: &[u8]) -> Result<(), i32> {
+        // SAFETY: `buf` is readable for its length.
+        let n = unsafe { libc::write(self.0, buf.as_ptr().cast(), buf.len()) };
+        if n == buf.len() as isize {
+            Ok(())
+        } else if n >= 0 {
+            Err(libc::EIO)
         } else {
             Err(last_errno())
         }

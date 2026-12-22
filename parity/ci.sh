@@ -15,7 +15,7 @@ run() {
     (( status > maximum )) && maximum=$status
     return 0
 }
-run 'Bash syntax' bash -c 'for source in parity/*.sh parity/tests/*.sh bench/*.sh parity/tests/make vendor/pg_bulkload/tests/library/*.sh; do bash -n "$source" || exit; done'
+run 'Bash syntax' bash -c 'for source in parity/*.sh parity/tests/*.sh bench/*.sh parallel/*.sh parity/tests/make vendor/pg_bulkload/tests/library/*.sh; do [[ -f $source ]] || continue; bash -n "$source" || exit; done'
 run 'Parity Compose configuration' docker compose -f docker/parity/compose.yaml config --quiet
 run 'Benchmark Compose configuration' docker compose -f docker/bench/compose.yaml config --quiet
 run 'Parallel Compose configuration' docker compose -f docker/parallel/compose.yaml config --quiet

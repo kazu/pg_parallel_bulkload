@@ -26,7 +26,7 @@ impl TupDesc {
     }
 
     /// `TupleDescAttr(desc, i)`: the full attribute after the compact ones (PG 18).
-    fn attr(self, i: usize) -> &'static pg_sys::FormData_pg_attribute {
+    pub(crate) fn attr(self, i: usize) -> &'static pg_sys::FormData_pg_attribute {
         assert!(i < self.natts());
         // SAFETY: the PG 18 layout: natts CompactAttributes, then natts
         // FormData_pg_attribute; the descriptor outlives the loader's use.
@@ -129,6 +129,82 @@ impl Tuple {
                 isnull.as_mut_ptr(),
             )
         }
+    }
+
+    /// Format a heap row as pg_bulkload writes a removed duplicate to its bad file.
+    pub(crate) fn format_bulkload_record(self, desc: TupDesc) -> String {
+        match String::from_utf8(self.format_bulkload_record_bytes(desc)) {
+            Ok(text) => text,
+            Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+        }
+    }
+
+    /// Format a bad-file row in the database encoding.
+    pub(crate) fn format_bulkload_record_bytes(self, desc: TupDesc) -> Vec<u8> {
+        let columns = desc.natts();
+        let mut values = Box::<[Datum]>::new_uninit_slice(columns);
+        let mut nulls = Box::<[bool]>::new_uninit_slice(columns);
+        // SAFETY: Each output has desc.natts() slots. PG18 initializes both
+        // outputs for every attribute, including NULL and missing attributes.
+        let (values, nulls) = unsafe {
+            super::raw::heap_deform_tuple(
+                self.0.as_ptr(),
+                desc.raw(),
+                values.as_mut_ptr().cast(),
+                nulls.as_mut_ptr().cast(),
+            );
+            (values.assume_init(), nulls.assume_init())
+        };
+
+        let mut bytes = Vec::new();
+        let mut need_comma = false;
+        let mut reserved_output = false;
+        for i in 0..columns {
+            let attr = desc.attr(i);
+            if attr.attisdropped {
+                continue;
+            }
+            if !nulls[i] && !reserved_output {
+                bytes.reserve(self.size().max(16));
+                reserved_output = true;
+            }
+            if need_comma {
+                bytes.push(b',');
+            }
+            need_comma = true;
+            if nulls[i] {
+                continue;
+            }
+
+            // SAFETY: the descriptor gives the type of this live datum, and
+            // PostgreSQL owns the output string in the current memory context.
+            let value = unsafe {
+                let mut output_oid = pg_sys::Oid::INVALID;
+                let mut is_varlena = false;
+                super::raw::getTypeOutputInfo(attr.atttypid, &mut output_oid, &mut is_varlena);
+                std::ffi::CStr::from_ptr(super::raw::OidOutputFunctionCall(output_oid, values[i]))
+                    .to_bytes()
+            };
+            let needs_quotes = value.is_empty()
+                || value.iter().any(|&byte| {
+                    matches!(byte, b'"' | b'\\' | b'(' | b')' | b',')
+                        // SAFETY: isspace accepts the unsigned byte value as c_int.
+                        || unsafe { libc::isspace(byte as i32) != 0 }
+                });
+            if needs_quotes {
+                bytes.push(b'"');
+            }
+            for &byte in value {
+                if matches!(byte, b'"' | b'\\') {
+                    bytes.push(byte);
+                }
+                bytes.push(byte);
+            }
+            if needs_quotes {
+                bytes.push(b'"');
+            }
+        }
+        bytes
     }
 
     /// `heap_copytuple`: a copy in the current memory context.

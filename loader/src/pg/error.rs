@@ -82,6 +82,76 @@ pub fn raise(code: PgSqlErrorCode, message: impl Display) -> ! {
     unreachable!("ereport(ERROR) returned")
 }
 
+/// `ereport(ERROR, (errcode(MAKE_SQLSTATE(...)), errmsg(message)))`.
+pub fn raise_sqlstate(state: &str, message: &str) -> ! {
+    raise_sqlstate_detail(state, message, None)
+}
+
+/// Raise a child backend's error with its SQLSTATE and optional DETAIL.
+pub fn raise_sqlstate_detail(state: &str, message: &str, detail: Option<&str>) -> ! {
+    let bytes: &[u8; 5] = state
+        .as_bytes()
+        .try_into()
+        .expect("SQLSTATE must contain exactly five bytes");
+    assert!(
+        bytes
+            .iter()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()),
+        "SQLSTATE must contain only ASCII uppercase letters or digits"
+    );
+    let message = CString::new(message).expect("no NUL in an error message");
+    let detail = detail.map(|text| CString::new(text).expect("no NUL in an error detail"));
+    // SAFETY: PostgreSQL's ereport sequence, protected by pgrx's FFI boundary.
+    unsafe {
+        pg_sys::ffi::pg_guard_ffi_boundary(|| {
+            if super::raw::errstart(PgLogLevel::ERROR as i32, std::ptr::null()) {
+                super::raw::errcode(make_sqlstate(bytes));
+                super::raw::errmsg(c"%s".as_ptr(), message.as_ptr());
+                if let Some(detail) = &detail {
+                    super::raw::errdetail(c"%s".as_ptr(), detail.as_ptr());
+                }
+                super::raw::errfinish(c"ppbl".as_ptr(), 0, std::ptr::null());
+            }
+        })
+    }
+    unreachable!("ereport(ERROR) returned")
+}
+
+/// Relay a child backend's non-error libpq notice with its SQLSTATE and DETAIL.
+pub fn report_sqlstate(level: PgLogLevel, state: &str, message: &str, detail: Option<&str>) {
+    // A libpq notice receiver must return to C; errors are raised after the
+    // libpq call returns, through `raise_sqlstate` instead.
+    if level as i32 >= PgLogLevel::ERROR as i32 {
+        return;
+    }
+    let code = match <&[u8; 5]>::try_from(state.as_bytes()) {
+        Ok(bytes)
+            if bytes
+                .iter()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) =>
+        {
+            make_sqlstate(bytes)
+        }
+        _ => PgSqlErrorCode::ERRCODE_INTERNAL_ERROR as i32,
+    };
+    let message = CString::new(message.replace('\0', " ")).expect("NUL bytes were replaced");
+    let detail =
+        detail.map(|text| CString::new(text.replace('\0', " ")).expect("NUL bytes were replaced"));
+    // SAFETY: PostgreSQL's ereport sequence, protected by pgrx's FFI boundary.
+    unsafe {
+        pg_sys::ffi::pg_guard_ffi_boundary(|| {
+            if super::raw::errstart(level as i32, std::ptr::null()) {
+                super::raw::errcode(code);
+                super::raw::errmsg(c"%s".as_ptr(), message.as_ptr());
+                if let Some(detail) = &detail {
+                    super::raw::errdetail(c"%s".as_ptr(), detail.as_ptr());
+                }
+                super::raw::errfinish(c"ppbl".as_ptr(), 0, std::ptr::null());
+            }
+        })
+    }
+}
+
 /// `ereport(ERROR, (errcode(code), errmsg(message), errdetail(detail)))`.
 pub fn raise_with_detail(code: PgSqlErrorCode, message: impl Display, detail: impl Display) -> ! {
     pgrx::ereport!(

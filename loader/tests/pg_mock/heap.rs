@@ -140,6 +140,12 @@ pub extern "C-unwind" fn ReadBuffer(
 pub extern "C-unwind" fn LockBuffer(_buffer: pg_sys::Buffer, _mode: c_int) {}
 
 #[no_mangle]
+pub extern "C-unwind" fn LockBufferInternal(_buffer: pg_sys::Buffer, _mode: c_int) {}
+
+#[no_mangle]
+pub extern "C-unwind" fn UnlockBuffer(_buffer: pg_sys::Buffer) {}
+
+#[no_mangle]
 pub extern "C-unwind" fn ReleaseBuffer(_buffer: pg_sys::Buffer) {}
 
 /// Let go, the one buffer no longer holds the block: what is read from it

@@ -1,5 +1,5 @@
-pg-parallel-bulkload (0.8.0-1) unstable; urgency=medium
+pg-parallel-bulkload (0.11.0-1) unstable; urgency=medium
 
-  * Package the PostgreSQL 18 module and commands.
+  * Package the PostgreSQL 19 module and commands.
 
  -- Kazuhisa TAKEI <x@mmap.dev>  Fri, 18 Dec 2026 00:00:00 +0900

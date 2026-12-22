@@ -46,7 +46,7 @@ impl Block {
         unsafe {
             super::raw::PageAddItemExtended(
                 self.raw(),
-                item.as_ptr() as pg_sys::Item,
+                item.as_ptr().cast(),
                 item.len(),
                 pg_sys::InvalidOffsetNumber,
                 pg_sys::PAI_IS_HEAP as i32,
@@ -73,14 +73,17 @@ impl Block {
         // SAFETY: an initialised page header.
         unsafe {
             let header = &mut *(self.raw() as pg_sys::PageHeader);
-            header.pd_lsn.xlogid = (lsn >> 32) as u32;
-            header.pd_lsn.xrecoff = lsn as u32;
+            header.pd_lsn.lsn = if cfg!(target_endian = "little") {
+                lsn.rotate_left(32)
+            } else {
+                lsn
+            };
         }
     }
 
-    /// `PageSetChecksumInplace(page, blkno)`.
+    /// `PageSetChecksum(page, blkno)`.
     pub fn set_checksum_inplace(&mut self, blkno: pg_sys::BlockNumber) {
         // SAFETY: an initialised page.
-        unsafe { super::raw::PageSetChecksumInplace(self.raw(), blkno) }
+        unsafe { super::raw::PageSetChecksum(self.raw(), blkno) }
     }
 }

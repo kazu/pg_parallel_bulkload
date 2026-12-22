@@ -4,7 +4,7 @@
 
 ## ソースからインストールする
 
-対象の PostgreSQL 18 と同じ版の開発ヘッダーと PGXS、libpq の開発ヘッダー、Git、GNU Make、C コンパイラ、Clang・libclang、rustup を用意します。Rust のバージョンは [rust-toolchain.toml](../rust-toolchain.toml) が指定します。Debian 用の開発パッケージは [Dockerfile](../docker/bench/Dockerfile) でも確認できます。
+対象の PostgreSQL 19 と同じ版の開発ヘッダーと `pg_config`、libpq の開発ヘッダー、Git、GNU Make、C コンパイラ、Clang・libclang、rustup を用意します。Rust のバージョンは [rust-toolchain.toml](../rust-toolchain.toml) が指定します。Debian 用の開発パッケージは [パッケージ用 Dockerfile](../docker/package/Dockerfile) でも確認できます。
 
 リポジトリのルートで実行します。コマンドは Bash、Zsh、Nushell で共通です。
 
@@ -16,29 +16,29 @@ sudo make install
 PostgreSQL が複数ある場合は、両方のコマンドに同じ `PG_CONFIG` を指定します。以下は Debian の配置例です。
 
 ```sh
-make PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config
-sudo make install PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config
+make PG_CONFIG=/usr/lib/postgresql/19/bin/pg_config
+sudo make install PG_CONFIG=/usr/lib/postgresql/19/bin/pg_config
 ```
 
-`make` は固定版の pg_bulkload と ppbl をビルドします。`make install` は対象の PostgreSQL に実行ファイル、共有ライブラリ、拡張ファイルを配置します。パッケージング時は `DESTDIR` で一時配置先を指定できます。 [PostgreSQL の pg_config](https://www.postgresql.org/docs/18/app-pgconfig.html)
+`make` は ppbl をビルドします。`make install` は対象の PostgreSQL に ppbl の実行ファイル、共有ライブラリ、拡張ファイルを配置します。パッケージング時は `DESTDIR` で一時配置先を指定できます。 [PostgreSQL の pg_config](https://www.postgresql.org/docs/19/app-pgconfig.html)
 
 ## Debian パッケージを使う
 
-Docker、Docker Compose、Git、GNU Make を用意し、リポジトリのルートで `make deb` を実行します。生成物は `target/deb/` に置かれます。Debian 12 の amd64 で PostgreSQL 18 の PGDG パッケージを使う場合の導入例です。コマンドは Bash、Zsh、Nushell で共通です。
+Docker、Docker Compose、Git、GNU Make を用意し、リポジトリのルートで `make deb` を実行します。生成物は `target/deb/` に置かれます。Debian 12 の amd64 で PostgreSQL 19 のパッケージを使う場合の導入例です。コマンドは Bash、Zsh、Nushell で共通です。
 
 ```sh
 cd target/deb
-sudo apt install ./postgresql-18-pg-parallel-bulkload_0.8.0-1_amd64.deb
+sudo apt install ./postgresql-19-pg-parallel-bulkload_0.11.0-1_amd64.deb
 ```
 
-パッケージには ppbl と対応する pg_bulkload が入り、`postgresql-18` に依存します。同じファイルを提供する `postgresql-18-pg-bulkload` パッケージとは同時に導入できません。インストール後、対象データベースで拡張を作成します。
+パッケージには ppbl が入り、`postgresql-19` に依存します。インストール後、対象データベースで拡張を作成します。
 
 ## SQLからロードする
 
-対象データベースの管理者として次を一度実行します。`CASCADE` は必要な `pg_bulkload` 拡張も作成します。
+対象データベースの管理者として次を一度実行します。
 
 ```sql
-CREATE EXTENSION ppbl CASCADE;
+CREATE EXTENSION ppbl;
 ```
 
 DIRECTの例では、ヘッダーのない `rows.csv` に `1,alpha` と `2,beta` を1行ずつ書きます。seekzstdsepが未導入であればインストールし、変換したファイルをPostgreSQLサーバーのOSユーザーが読み取れる場所に置きます。コマンドはBashとNushellで共通です。
@@ -66,10 +66,6 @@ SELECT * FROM ppbl.load(ARRAY[
 ```
 
 `ppbl.load` はpg_bulkloadの制御ファイルと同じ `KEY=VALUE` を受け取り、ロード件数、エラー数、重複件数、所要時間を返します。
-
-## pg_bulkloadのCLIから使う
-
-pg_bulkload CLIの呼び出し先をppblに切り替えるには、対象データベースで [ppbl-swap.sql](../parity/ppbl-swap.sql) を適用します。同じデータベースで [ppbl-restore.sql](../parity/ppbl-restore.sql) を適用すると元の関数に戻ります。切り替えはそのデータベースのpg_bulkload CLI利用者全員に適用されます。
 
 ## オプション
 
@@ -115,6 +111,6 @@ glob の展開と件数の条件の詳細は、[`input_list`](../loader/src/opti
 
 ## モードと運用上の条件
 
-`TYPE=FUNCTION`・`TYPE=TUPLE` と `WRITER=BUFFERED` は、pg_bulkloadの直列経路を使います。pg_bulkloadのwriterがINCLUDE列を持つB-tree索引へマージする場合は、索引にルートページがあるか、一意索引で `DUPLICATE_ERRORS` が0より大きいと、ロードは行を読む前にエラーになります。BUFFEREDのロードは同じ表にDIRECTで実行できます。FUNCTION入力の場合は、対象のINCLUDE索引をロード前に外して後で作り直します。一意性をロード中も保証するには、INCLUDE列を持たない同等の一意索引を使います。
+`TYPE=FUNCTION`・`TYPE=TUPLE` は専用の直列処理を使い、`WRITER=BUFFERED` はリーダープロセスで行を挿入します。INCLUDE列を持つB-tree索引へマージする場合は、索引にルートページがあるか、一意索引で `DUPLICATE_ERRORS` が0より大きいと、ロードは行を読む前にエラーになります。BUFFEREDのロードは同じ表にDIRECTで実行できます。FUNCTION入力の場合は、対象のINCLUDE索引をロード前に外して後で作り直します。一意性をロード中も保証するには、INCLUDE列を持たない同等の一意索引を使います。
 
 DIRECT の既定設定でも、直前の checkpoint より後に VACUUM などで切り詰められた表へのロードは、追記したヒープと TOAST のページを WAL に全ページで記録する。記録しないと、確定したロードの行がサーバの異常終了後の WAL 再生で消える。切り詰めの有無は checkpoint 以降の WAL を読んで調べ、追記したページがその WAL より少ないときは調べずに記録する。中断時の自動復旧を含む対応は作業中。

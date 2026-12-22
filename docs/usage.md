@@ -4,7 +4,7 @@
 
 ## Install from source
 
-Install the PostgreSQL 18 development headers and PGXS matching the target server, the libpq development headers, Git, GNU Make, a C compiler, Clang and libclang, and rustup. [rust-toolchain.toml](../rust-toolchain.toml) selects the Rust version. See the [Dockerfile](../docker/bench/Dockerfile) for the Debian build dependencies.
+Install the PostgreSQL 19 development headers and `pg_config` matching the target server, the libpq development headers, Git, GNU Make, a C compiler, Clang and libclang, and rustup. [rust-toolchain.toml](../rust-toolchain.toml) selects the Rust version. See the [package Dockerfile](../docker/package/Dockerfile) for the Debian build dependencies.
 
 Run these commands from the repository root in Bash, Zsh, or Nushell.
 
@@ -16,29 +16,29 @@ sudo make install
 If you have multiple PostgreSQL installations, pass the same `PG_CONFIG` to both commands. On Debian, use the path below.
 
 ```sh
-make PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config
-sudo make install PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config
+make PG_CONFIG=/usr/lib/postgresql/19/bin/pg_config
+sudo make install PG_CONFIG=/usr/lib/postgresql/19/bin/pg_config
 ```
 
-`make` builds ppbl and the pinned pg_bulkload. `make install` puts the executables, shared libraries, and extension files in the target PostgreSQL installation. Packagers can stage the files under `DESTDIR`. [PostgreSQL pg_config documentation](https://www.postgresql.org/docs/18/app-pgconfig.html)
+`make` builds ppbl. `make install` puts the ppbl executable, shared library, and extension files in the target PostgreSQL installation. Packagers can stage the files under `DESTDIR`. [PostgreSQL pg_config documentation](https://www.postgresql.org/docs/19/app-pgconfig.html)
 
 ## Use the Debian package
 
-Install Docker, Docker Compose, Git, and GNU Make and run `make deb` from the repository root. The package appears in `target/deb/`. The following installation example uses Debian 12 amd64 with PostgreSQL 18 from PGDG. These commands work in Bash, Zsh, and Nushell.
+Install Docker, Docker Compose, Git, and GNU Make and run `make deb` from the repository root. The package appears in `target/deb/`. The following installation example uses Debian 12 amd64 with PostgreSQL 19 packages. These commands work in Bash, Zsh, and Nushell.
 
 ```sh
 cd target/deb
-sudo apt install ./postgresql-18-pg-parallel-bulkload_0.8.0-1_amd64.deb
+sudo apt install ./postgresql-19-pg-parallel-bulkload_0.11.0-1_amd64.deb
 ```
 
-The package includes ppbl and its matching pg_bulkload and depends on `postgresql-18`. It conflicts with `postgresql-18-pg-bulkload`, which installs some of the same files. Create the extension in the target database after installing the package.
+The package includes ppbl and depends on `postgresql-19`. Create the extension in the target database after installing the package.
 
 ## Load from SQL
 
-Run this once in the target database as an administrator. `CASCADE` also creates the required `pg_bulkload` extension.
+Run this once in the target database as an administrator.
 
 ```sql
-CREATE EXTENSION ppbl CASCADE;
+CREATE EXTENSION ppbl;
 ```
 
 For a DIRECT load, create `rows.csv` with two headerless rows, `1,alpha` and `2,beta`. Install seekzstdsep if it is missing, then convert the file and place the output where the PostgreSQL server's OS user can read it. These commands work in Bash and Nushell.
@@ -66,10 +66,6 @@ SELECT * FROM ppbl.load(ARRAY[
 ```
 
 `ppbl.load` accepts the same `KEY=VALUE` options as a pg_bulkload control file and returns row, error, and duplicate counts along with timing information.
-
-## Use the pg_bulkload CLI
-
-Apply [ppbl-swap.sql](../parity/ppbl-swap.sql) in the target database to route pg_bulkload CLI calls to ppbl. Apply [ppbl-restore.sql](../parity/ppbl-restore.sql) in that database to restore the original function. The switch applies to all pg_bulkload CLI users of that database.
 
 ## Options
 
@@ -104,6 +100,6 @@ The code documents the matching and frame checks. [Input list](../loader/src/opt
 
 ## Mode and operational requirements
 
-`TYPE=FUNCTION`, `TYPE=TUPLE` and `WRITER=BUFFERED` use the pg_bulkload serial path. When that writer would merge into a B-tree index with INCLUDE columns, ppbl rejects the load before reading input if the index has a root page or if it is unique and `DUPLICATE_ERRORS` is greater than zero. For BUFFERED loads, use DIRECT on the same table. For FUNCTION input, remove and rebuild the affected INCLUDE index. If it enforces uniqueness, keep an equivalent unique index without INCLUDE columns during the load.
+`TYPE=FUNCTION` and `TYPE=TUPLE` use dedicated serial processing. With `WRITER=BUFFERED`, the leader process inserts rows. When a load would merge into a B-tree index with INCLUDE columns, ppbl rejects it before reading input if the index has a root page or if it is unique and `DUPLICATE_ERRORS` is greater than zero. For BUFFERED loads, use DIRECT on the same table. For FUNCTION input, remove and rebuild the affected INCLUDE index. If it enforces uniqueness, keep an equivalent unique index without INCLUDE columns during the load.
 
 On a table truncated after the last checkpoint, a DIRECT load with default settings records appended heap and TOAST pages as full pages in WAL. This protects committed rows during WAL replay after a crash. The loader checks WAL since the checkpoint for a truncation and writes the full pages immediately when the appended pages are cheaper to log than scanning that WAL. Automatic recovery after an interrupted load is in development.

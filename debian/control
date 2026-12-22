@@ -2,15 +2,14 @@ Source: pg-parallel-bulkload
 Section: database
 Priority: optional
 Maintainer: Kazuhisa TAKEI <x@mmap.dev>
-Build-Depends: debhelper-compat (= 13), postgresql-server-dev-18, libpq-dev, clang, libclang-dev
+Build-Depends: debhelper-compat (= 13), postgresql-server-dev-19, libpq-dev, clang, libclang-dev
 Standards-Version: 4.7.2
 Rules-Requires-Root: no
 
-Package: postgresql-18-pg-parallel-bulkload
+Package: postgresql-19-pg-parallel-bulkload
 Architecture: any
-Depends: postgresql-18, ${shlibs:Depends}, ${misc:Depends}
-Conflicts: postgresql-18-pg-bulkload
-Description: parallel bulk loader for PostgreSQL 18
+Depends: postgresql-19, ${shlibs:Depends}, ${misc:Depends}
+Description: parallel bulk loader for PostgreSQL 19
  Loads data using the pg_bulkload input and writer modes. DIRECT loads can
  distribute input processing, heap writes and B-tree construction across
- worker processes. Includes the matching pg_bulkload library and tools.
+ worker processes.

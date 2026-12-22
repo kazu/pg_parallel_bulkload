@@ -1024,7 +1024,7 @@ pub unsafe extern "C-unwind" fn _bt_dedup_save_htid(
 
 /// Checksums are off (DataChecksumsEnabled).
 #[no_mangle]
-pub extern "C-unwind" fn PageSetChecksumInplace(_page: pg_sys::Page, _blkno: pg_sys::BlockNumber) {}
+pub extern "C-unwind" fn PageSetChecksum(_page: pg_sys::Page, _blkno: pg_sys::BlockNumber) {}
 
 /// No progress is reported.
 #[no_mangle]

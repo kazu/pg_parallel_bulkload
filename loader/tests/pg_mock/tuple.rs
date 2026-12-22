@@ -126,6 +126,7 @@ pub unsafe extern "C-unwind" fn fmgr_info(function_id: Oid, finfo: *mut pg_sys::
 }
 
 /// int.c's int4in.
+#[no_mangle]
 unsafe extern "C-unwind" fn int4in(fcinfo: pg_sys::FunctionCallInfo) -> Datum {
     // SAFETY: a cstring argument.
     let s = unsafe { CStr::from_ptr((*fcinfo).args.as_slice(1)[0].value.cast_mut_ptr::<c_char>()) };

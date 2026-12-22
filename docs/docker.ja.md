@@ -10,7 +10,7 @@ Docker と Docker Compose を用意し、リポジトリのルートで実行し
 make docker-up
 ```
 
-PostgreSQL 18 と pg_bulkload のベースイメージを作り、その上に ppbl をビルドします。ppbl のイメージでは Rust の整形チェック、Clippy、リリースビルド、Rust テストを実行します。 [開発用 Dockerfile](../docker/parallel/Dockerfile)
+PostgreSQL 19.0 のイメージ上で ppbl をビルドします。イメージのビルド時に Rust の整形チェック、Clippy、リリースビルド、Rust テストを実行します。[開発用 Dockerfile](../docker/parallel/Dockerfile)
 
 ## コンテナ内でロードを試す
 
@@ -21,7 +21,7 @@ docker compose -p ppbl -f docker/parallel/compose.yaml exec -u postgres db psql 
 `psql` でサンプル CSV を作り、イメージに含まれる seekzstdsep で変換してからロードします。
 
 ```sql
-CREATE EXTENSION ppbl CASCADE;
+CREATE EXTENSION ppbl;
 CREATE TABLE import_rows (id bigint PRIMARY KEY, label text NOT NULL);
 COPY (VALUES (1, 'alpha'), (2, 'beta')) TO '/tmp/ppbl-rows.csv' CSV;
 \! cd /tmp && seekzstdsep convert -c 100000 -k ppbl-rows.csv ppbl-rows.csv.seek.zst
@@ -37,16 +37,22 @@ SELECT count, parse_errors FROM ppbl.load(ARRAY[
 
 `psql` を終了して `make docker-down` でコンテナを停止します。次回の起動でもデータを使えます。
 
-## 回帰試験とベンチ
+## 回帰試験
 
-リポジトリのルートから実行します。各コマンドはBashとNushellで共通で、PostgreSQLと試験はDocker内で動きます。
+[PostgreSQL 19 のロード回帰](../parallel/pg19-regression.sh) は DIRECT・BUFFERED、FILTER、索引、再起動後のデータを確認します。リポジトリのルートから Bash、Zsh、Nushell のいずれかで実行します。
 
-| 目的 | コマンド | 結果 |
-|---|---|---|
-| ゲート（ビルド、`loader/tests/*.sql`、`direct.sql` の pgb/ppbl 比較） | `bash parallel/run.sh` | `tmp/t4-results/probe/` |
-| T2 の整合性検査 | `bash parallel/integrity.sh` | `tmp/t4-results/integrity/results.csv` |
-| 強制終了と再起動の行列 | `PARITY_INDEX_BREAK=smgrwritev PARITY_INDEX_IGNORE=0 bash parallel/crash.sh` | `tmp/t4-results/crash-candidate/comparison.csv` |
-| 段ベンチ（1・2・4・8・16 CPU、基準と交互） | `bash parallel/scale.sh`、基準の段は `bash parallel/pgb-stages.sh`、表は `nu parallel/stages.nu` | `tmp/t4-results/bench/<suite>/` |
-| 単一ファイル・追記の段ベンチ | `bash parallel/merge-scale.sh <cpus> <workers> <stage> <merge-workers>...`、表は `nu parallel/summ-merge.nu` | 同上 |
+```sh
+docker build -f docker/parallel/Dockerfile --target final -t ppbl-pg19:local .
+env PPBL_GATE_IMAGE=ppbl-pg19:local bash parallel/pg19-regression.sh
+```
+
+[パッケージのスモーク試験](../docker/package/check-smoke.sh) は、新規 PostgreSQL 19 コンテナへの ppbl 導入、DIRECT ロードと索引、初期化時の fast shutdown 後の再起動を確認します。専用 Compose プロジェクトで次を順番に実行します。
+
+```sh
+docker compose -p ppbl-package-smoke -f docker/package/compose.yaml down -v
+docker compose -p ppbl-package-smoke -f docker/package/compose.yaml build smoke
+docker compose -p ppbl-package-smoke -f docker/package/compose.yaml up -d --no-build --wait smoke
+env PPBL_PACKAGE_PROJECT=ppbl-package-smoke bash docker/package/check-smoke.sh
+```
 
 [pg_bulkloadとの同等性検証](../parity/README.md) · [性能の計測手順](../bench/README.md)

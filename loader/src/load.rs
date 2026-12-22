@@ -1,6 +1,6 @@
 //! CSV file -> heap pages with N load workers: N Rust reader threads write
 //! into shared-memory slots, every worker splits fields in place,
-//! converts them with libpgbulkload's TupleFormer, applies the FILTER and the
+//! converts them with the Rust tuple former, applies the FILTER and the
 //! checks the way pg_bulkload's ReaderNext does, and writes its own extents of
 //! the relation (direct.rs).
 //!
@@ -188,8 +188,8 @@ pub struct Options {
     /// -1: the database encoding
     pub encoding: i32,
     pub check_constraints: bool,
-    /// TYPE = BINARY: records of `stride` bytes, converted by libpgbulkload's
-    /// BinaryParser, which every process builds from `parser_params`, the
+    /// TYPE = BINARY: records of `stride` bytes, converted by the Rust
+    /// binary parser, which every process builds from `parser_params`, the
     /// parser's own options as consecutive NUL-terminated "KEY=VALUE" strings
     /// (COL, PRESERVE_BLANKS, STRIDE; not FILTER, which stays ours).
     pub binary: bool,
@@ -1013,13 +1013,12 @@ fn sample_ranges(
 /// DUPLICATE_ERRORS > 0 or entries already has its duplicates resolved by
 /// the leader, one such index at a time.  The builds to follow in order: the
 /// TOAST table's, then the resolved ones.
-fn prepare_builds(
+pub(crate) fn prepare_builds(
     rel: &Rel,
     toastrel: Option<&Rel>,
-    area: Area,
+    region: shm::Region,
     max_dup_errors: i64,
 ) -> Vec<usize> {
-    let region = area.merge_region();
     let mut base = 0;
     let mut order = Vec::new();
     let mut rank = 0;
@@ -1940,7 +1939,12 @@ fn load(rel: &Rel, opts: &Options) -> LoadResult {
             }
         };
         let (synced, flushed) = merge_syncing(to_sync(), unlink_loadstatus, !buffered, |h| {
-            prepare_builds(rel, toastrel.as_ref(), area, opts.max_dup_errors);
+            prepare_builds(
+                rel,
+                toastrel.as_ref(),
+                area.merge_region(),
+                opts.max_dup_errors,
+            );
             let files = own_spools.expect("the single process's runs");
             let ntoast = toastrel.as_ref().map_or(0, index::index_count);
             {
@@ -2183,7 +2187,12 @@ fn load(rel: &Rel, opts: &Options) -> LoadResult {
         let area = backing.area();
         let (synced, flushed) = merge_syncing(to_sync(), unlink_loadstatus, !buffered, |h| {
             let pool = backing.pool.as_ref().expect("the pool");
-            let order = prepare_builds(rel, toastrel.as_ref(), area, opts.max_dup_errors);
+            let order = prepare_builds(
+                rel,
+                toastrel.as_ref(),
+                area.merge_region(),
+                opts.max_dup_errors,
+            );
             // the new files changed catalog rows again: the processes, which
             // have the combo command IDs of their start, open the indexes later
             let mut combo_cids = Segment::create(xact::combo_cid_state_size());
@@ -2792,7 +2801,7 @@ struct Run<'a> {
     /// FORCE_NOT_NULL per attribute, and the NULL string it stands for
     force_not_null: Vec<bool>,
     null_string: CString,
-    /// TYPE = BINARY: libpgbulkload's BinaryParser
+    /// TYPE = BINARY: the Rust binary parser
     parser: Option<bl::Parser>,
     /// its rows: the table's, or the leader FILTER's first arguments
     parser_desc: TupDesc,
@@ -3367,7 +3376,7 @@ impl<'a> Run<'a> {
                 // row's state lives in `self` and the outer locals, not in the frames
                 // the longjmp skips.
                 if binary {
-                    // fixed-length records: libpgbulkload converts, the rest is as CSV
+                    // fixed-length records: the Rust parser converts, the rest is as CSV
                     let mut off = 0usize;
                     loop {
                         let this = &mut *self;
@@ -3387,14 +3396,15 @@ impl<'a> Run<'a> {
                                     raw_base_off + *off_ref as u64
                                 };
                                 this.parser
-                                    .as_ref()
+                                    .as_mut()
                                     .expect("the binary parser")
                                     .set_parsing_field(0);
                                 this.parsing_field = -1;
                                 let data = &mut *data_ref;
                                 let off = *off_ref;
+                                // input::Reader appends one sentinel byte to every batch.
                                 this.convert_binary_row(
-                                    &data[off..off + stride],
+                                    &mut data[off..off + stride + 1],
                                     raw_base,
                                     *record_ref,
                                 );
@@ -3557,9 +3567,14 @@ impl<'a> Run<'a> {
 
     /// TYPE = BINARY: the record's tuple, as pg_bulkload's ReaderNext makes
     /// it, held and placed; inside the slot's try.
-    fn convert_binary_row(&mut self, record_bytes: &[u8], raw_base: Option<&[u8]>, record: u64) {
+    fn convert_binary_row(
+        &mut self,
+        record_bytes: &mut [u8],
+        raw_base: Option<&[u8]>,
+        record: u64,
+    ) {
         let this = self;
-        let parser = this.parser.as_ref().expect("the binary parser");
+        let parser = this.parser.as_mut().expect("the binary parser");
         let checker = &mut this.checker;
         let former = &mut this.former;
         let filter = &mut this.filter;
@@ -3568,7 +3583,7 @@ impl<'a> Run<'a> {
         let filter_here = this.filter_here;
         let is_worker = this.worker.is_some();
         let parsing_field = &mut this.parsing_field;
-        let tuple = parser.convert_binary_record(checker, record_bytes);
+        let tuple = parser.convert_binary_record(checker, record_bytes, argdesc.is_some());
         let t = if argdesc.is_some() {
             // leader route: the COLs are the first arguments, the FILTER's
             // defaults the rest (never fewer COLs than the FILTER needs: the
@@ -3661,7 +3676,7 @@ impl<'a> Run<'a> {
 
     /// `close_run`: the single process hands its run files back for the build.
     fn close(mut self) -> (Option<RunFiles>, Option<RunFiles>) {
-        if let Some(p) = &self.parser {
+        if let Some(p) = &mut self.parser {
             p.term();
         }
         let mut spools = None;
@@ -3827,7 +3842,7 @@ fn check_list_frames(input: &str, reader: &mut InputReader, nframes: u64) {
 
 /// Background worker: the per-row sequence on the pool's shared ring.
 pub fn worker_main(ctx: &mut WorkerContext) {
-    // one try around it all, so an ERROR raised by libpgbulkload outside the
+    // one try around it all, so a PostgreSQL ERROR raised outside the
     // per-row tries reaches the pool's record of the failure instead of
     // longjmping past it
     let result = try_pg(|| worker_run(ctx));

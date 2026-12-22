@@ -1,20 +1,15 @@
-//! A load through pg_bulkload's writer into a table with an INCLUDE index
-//! (pg_mock/index.rs, `Table::include`): WRITER = BUFFERED, and TYPE =
-//! FUNCTION with either of pg_bulkload's writers.  pg_bulkload's index build
-//! at the writer's close merges into the index when it has a root page, or is
-//! unique and DUPLICATE_ERRORS is above 0 (lib/pg_btree.c `_bt_mergebuild`),
-//! and that merge can crash the server; the load is refused then with an
-//! ERROR before a row is read.  Otherwise it goes on into pg_bulkload's
-//! spool, or its RunBulkLoad, where pg_mock stops it (`SPOOL_BEGUN`,
-//! `RUN_BULK_LOAD_BEGUN`).  A table without an INCLUDE
-//! index, and ppbl's own WRITER = DIRECT into one with entries, are loaded.
+//! Loads into a table with an INCLUDE index (pg_mock/index.rs, `Table::include`).
+//! The index merge can crash the server when it has a root page or is unique
+//! with DUPLICATE_ERRORS above 0. These loads must be refused before a row is
+//! read. Allowed CSV loads complete and build the index; FUNCTION and TUPLE
+//! inputs stop at source setup in the mocks.
 
 mod pg_mock;
 
-use pg_mock::call::RUN_BULK_LOAD_BEGUN;
+use pg_mock::call::FUNCTION_SOURCE_BEGUN;
 use pg_mock::elog::Report;
 use pg_mock::file::DataDir;
-use pg_mock::index::{INDEX, SPOOL_BEGUN};
+use pg_mock::index::INDEX;
 use pg_mock::numbers::table;
 use pg_mock::rel::{Table, DATABASE};
 use pgrx::{pg_sys, PgSqlErrorCode};
@@ -48,16 +43,49 @@ fn write_index(root: bool) {
 /// `extra` options, its index's file written first (`write_index(root)`): the
 /// ERROR it raised, if any, and the rows it inserted with heap_insert.
 fn load(table: Table, root: bool, input: &str, extra: &[&str]) -> (Option<Report>, usize) {
-    let _dir = DataDir::new();
-    if table.indexed {
+    let dir = DataDir::new();
+    let indexed = table.indexed;
+    if indexed {
         write_index(root);
     }
     pg_mock::rel::set_table(table);
-    let mut options = vec!["OUTPUT=public.numbers", input];
+    // BINARY writes a file, so give it a real absolute path in this test's
+    // temporary data directory. Table writers still receive a relation name.
+    let output = if extra.contains(&"WRITER=BINARY") {
+        format!(
+            "OUTPUT={}",
+            std::env::current_dir()
+                .unwrap()
+                .join("numbers.bin")
+                .display()
+        )
+    } else {
+        "OUTPUT=public.numbers".to_owned()
+    };
+    let mut options = vec![output.as_str(), input];
     options.extend_from_slice(extra);
     pg_mock::heap::inserted();
     let raised = pg_mock::call::ppbl_load(&options).err();
-    (raised, pg_mock::heap::inserted())
+    let heap_inserted = pg_mock::heap::inserted();
+    // DIRECT writes heap pages without calling heap_insert. Count the tuples
+    // in this case's data file, keeping the index assertion on real rows.
+    let rows = if raised.is_none() && extra.contains(&"WRITER=DIRECT") {
+        assert_eq!(heap_inserted, 0, "DIRECT must write pages directly");
+        dir.heap_pages()
+            .iter()
+            .map(|page| pg_mock::page::tuples(page).len())
+            .sum()
+    } else {
+        heap_inserted
+    };
+    if raised.is_none() && indexed && !extra.contains(&"WRITER=BINARY") {
+        assert_eq!(
+            pg_mock::index::leaf_entries().len(),
+            rows,
+            "every loaded row must have an index entry"
+        );
+    }
+    (raised, rows)
 }
 
 /// `load` of the numbers' file, TYPE = CSV.
@@ -71,9 +99,8 @@ fn load_csv(table: Table, root: bool, extra: &[&str]) -> (Option<Report>, usize)
     load(table, root, &input, &options)
 }
 
-/// `load` of a function's rows, TYPE = FUNCTION (pg_bulkload's RunBulkLoad,
-/// which knows no PARALLEL_WORKERS): refused before the function is looked
-/// up, or stopped where RunBulkLoad begins (`RUN_BULK_LOAD_BEGUN`).
+/// `load` of a function's rows, TYPE = FUNCTION: refused before the function
+/// is looked up, or stopped when the Rust source resolves its function name.
 fn load_function(table: Table, root: bool, extra: &[&str]) -> (Option<Report>, usize) {
     let mut options = vec!["TYPE=FUNCTION"];
     options.extend_from_slice(extra);
@@ -135,6 +162,20 @@ fn spooled(loaded: (Option<Report>, usize)) -> String {
     loaded.0.expect("pg_mock's ERROR").message
 }
 
+fn stopped_before_row(loaded: (Option<Report>, usize)) -> String {
+    assert_eq!(loaded.1, 0, "source setup must not insert rows");
+    spooled(loaded)
+}
+
+fn accepted_csv(loaded: (Option<Report>, usize), case: &str) {
+    assert!(
+        loaded.0.is_none(),
+        "{case}: unexpected error: {:?}",
+        loaded.0
+    );
+    assert_eq!(loaded.1, 1000, "{case}: all CSV rows must be loaded");
+}
+
 /// `load_function` into the INCLUDE index with a root page, made `valid` or
 /// not, and of the access method `am`, in its relcache entry: the message of
 /// the ERROR that stopped it.
@@ -174,8 +215,8 @@ fn only_the_loads_pg_bulkload_merges_into_an_include_index_are_refused() {
         raised(load_csv(include(true), false, &with_dups)),
         refused(BUFFERED, true, UNIQUE)
     );
-    // TYPE = FUNCTION: pg_bulkload's DIRECT writer (the default, and in a
-    // second backend with MULTI_PROCESS) builds the indexes as BUFFERED does
+    // TYPE = FUNCTION: DIRECT (the default, including MULTI_PROCESS) and
+    // BUFFERED use the same unsafe index merge cases.
     let direct: [&[&str]; 3] = [&[], &["MULTI_PROCESS=YES"], &["WRITER=PARALLEL"]];
     for extra in direct {
         assert_eq!(
@@ -196,24 +237,18 @@ fn only_the_loads_pg_bulkload_merges_into_an_include_index_are_refused() {
 
     // not refused: no root page, and not unique or DUPLICATE_ERRORS = 0 (the
     // build anew, `_bt_load`), or no INCLUDE column
-    assert_eq!(
-        spooled(load_csv(include(false), false, &[buffered])),
-        SPOOL_BEGUN
+    accepted_csv(
+        load_csv(include(false), false, &[buffered]),
+        "nonunique-empty",
     );
-    assert_eq!(
-        spooled(load_csv(include(true), false, &[buffered])),
-        SPOOL_BEGUN
-    );
-    assert_eq!(
-        spooled(load_csv(plain_index(), true, &with_dups)),
-        SPOOL_BEGUN
-    );
+    accepted_csv(load_csv(include(true), false, &[buffered]), "unique-empty");
+    accepted_csv(load_csv(plain_index(), true, &with_dups), "plain-index");
     let (error, rows) = load_csv(table(0), false, &[buffered]);
     assert!(error.is_none(), "{error:?}");
     assert_eq!(rows, 1000, "no index: every row loaded");
-    // TYPE = FUNCTION handed to RunBulkLoad: no root page, and not unique or
+    // TYPE = FUNCTION reaches source name resolution: no root page, and not unique or
     // DUPLICATE_ERRORS unset or 0; TRUNCATE = YES (the index is empty when
-    // the writer opens it); no INCLUDE column; or WRITER = BINARY, a file
+    // the writer opens it); no INCLUDE column; or WRITER = BINARY, a file.
     let truncated = ["WRITER=BUFFERED", "TRUNCATE=YES"];
     for (table, root, extra) in [
         (include(false), false, &[][..]),
@@ -224,21 +259,21 @@ fn only_the_loads_pg_bulkload_merges_into_an_include_index_are_refused() {
         (include(false), true, &["WRITER=BINARY"][..]),
     ] {
         assert_eq!(
-            spooled(load_function(table, root, extra)),
-            RUN_BULK_LOAD_BEGUN,
+            stopped_before_row(load_function(table, root, extra)),
+            FUNCTION_SOURCE_BEGUN,
             "{extra:?}"
         );
     }
-    // TYPE = TUPLE, MULTI_PROCESS's second backend, whose first one checked
+    // TYPE = TUPLE: preflight accepts this index, then queue key validation
+    // rejects the synthetic :queue input before attaching shared memory.
     let tuple = ["TYPE=TUPLE", "WRITER=DIRECT"];
     assert_eq!(
-        spooled(load(include(false), true, "INPUT=:queue", &tuple)),
-        RUN_BULK_LOAD_BEGUN
+        stopped_before_row(load(include(false), true, "INPUT=:queue", &tuple)),
+        "invalid shmem key format: :queue"
     );
-    // an index pg_bulkload builds anew, not spooled (lib/pg_btree.c
-    // `IndexSpoolBegin`): not valid, or not a B-tree (GiST has INCLUDE too)
+    // An index built anew rather than merged: invalid, or non-B-tree.
     for (valid, am) in [(false, pg_sys::BTREE_AM_OID), (true, pg_sys::GIST_AM_OID)] {
-        assert_eq!(load_unspooled(valid, am), RUN_BULK_LOAD_BEGUN, "{am:?}");
+        assert_eq!(load_unspooled(valid, am), FUNCTION_SOURCE_BEGUN, "{am:?}");
     }
 
     // ppbl's own WRITER = DIRECT builds the index itself: not refused

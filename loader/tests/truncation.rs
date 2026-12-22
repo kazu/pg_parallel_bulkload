@@ -67,7 +67,11 @@ fn load_after(
 
 fn lsn(page: &[u8]) -> u64 {
     let h = pg_mock::page::header(page);
-    (u64::from(h.pd_lsn.xlogid) << 32) | u64::from(h.pd_lsn.xrecoff)
+    if cfg!(target_endian = "little") {
+        h.pd_lsn.lsn.rotate_left(32)
+    } else {
+        h.pd_lsn.lsn
+    }
 }
 
 #[test]

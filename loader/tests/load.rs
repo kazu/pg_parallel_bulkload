@@ -1,6 +1,5 @@
-//! `ppbl_load` called as PostgreSQL calls it, the loader linked as a library
-//! and libpgbulkload.so loaded as it is (pg_mock): a load into an existing
-//! table writes every row as pg_bulkload's DIRECT writer does
+//! `ppbl_load` called through pg_mock's PostgreSQL entry point: a load into
+//! an existing table writes every row through the DIRECT writer
 //! (pg_mock/numbers.rs).
 
 mod pg_mock;

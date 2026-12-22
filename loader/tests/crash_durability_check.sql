@@ -20,6 +20,13 @@ SELECT 1 / 0;
 \echo committed load rows were not preserved after crash
 SELECT 1 / 0;
 \endif
+SELECT NOT EXISTS ((TABLE durability_probe.upstream EXCEPT ALL TABLE expected)
+                   UNION ALL (TABLE expected EXCEPT ALL TABLE durability_probe.upstream)) AS upstream_ok \gset
+\if :upstream_ok
+\else
+\echo reference load content was not preserved after crash
+SELECT 1 / 0;
+\endif
 -- The UPDATE after the load touches neither of these.
 CREATE TEMP TABLE expected_large AS
 SELECT -1::bigint AS id, repeat(md5('seed'), 300) AS payload
@@ -42,5 +49,5 @@ SELECT 1 / 0;
 SELECT 1 / 0;
 \endif
 SELECT bt_index_check(indexrelid, true) FROM pg_index
- WHERE indrelid IN ('durability_probe.base'::regclass, 'durability_probe.large'::regclass,
+ WHERE indrelid IN ('durability_probe.base'::regclass, 'durability_probe.upstream'::regclass, 'durability_probe.large'::regclass,
                     'durability_probe.untouched'::regclass);

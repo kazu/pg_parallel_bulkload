@@ -331,6 +331,27 @@ pub unsafe extern "C-unwind" fn shm_mq_attach(
 }
 
 #[no_mangle]
+pub unsafe extern "C-unwind" fn shm_mq_send(
+    handle: *mut pg_sys::shm_mq_handle,
+    len: usize,
+    data: *const c_void,
+    nowait: bool,
+    _force_flush: bool,
+) -> c_int {
+    let queue = unsafe { &*(*handle.cast::<Handle>()).queue };
+    if nowait && queue.state.load(Ordering::Acquire) != 0 {
+        return 1; // SHM_MQ_WOULD_BLOCK
+    }
+    let bytes = if len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len) }
+    };
+    put(queue, bytes);
+    0 // SHM_MQ_SUCCESS
+}
+
+#[no_mangle]
 pub unsafe extern "C-unwind" fn shm_mq_receive(
     handle: *mut pg_sys::shm_mq_handle,
     len: *mut usize,

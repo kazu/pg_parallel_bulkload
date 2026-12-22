@@ -1,22 +1,25 @@
-//! `$libdir/ppbl`: pg_bulkload's loading, parallelised, as a PostgreSQL
-//! module on libpgbulkload (notes/T4.md).  The SQL entry point is
-//! `ppbl_load(text[])`, taking pg_bulkload's option array and returning the
-//! row of `pgbulkload.pg_bulkload()`.
+//! `$libdir/ppbl`: parallel bulk loading as a PostgreSQL module.
+//! The SQL entry point is `ppbl_load(text[])`.
 //!
 //! `unsafe` lives at the .so boundary only: the extern declarations
-//! (`bulkload`, `pg::raw`), the thin wrappers over PostgreSQL and
-//! libpgbulkload that uphold one invariant each (`pg`, `bl`), the place a byte
+//! (`pg::raw`), the thin wrappers over PostgreSQL that uphold one invariant
+//! each (`pg`, `bl`), the place a byte
 //! range of shared memory becomes a typed view (`shm`), and the exported
 //! entry points here.  The loader's logic has none.
 
 use pgrx::pg_sys;
 use pgrx::prelude::pg_guard;
 
+// Unit tests link this crate directly, outside a PostgreSQL backend. Reuse
+// the integration tests' PostgreSQL symbol mocks in that test executable.
+#[cfg(test)]
+#[path = "../tests/pg_mock/mod.rs"]
+mod pg_mock;
+
 #[cfg(feature = "probe")]
 mod bench;
 pub mod bl;
 pub mod btbuild;
-mod bulkload;
 pub mod direct;
 pub mod dups;
 mod input;
@@ -37,6 +40,8 @@ mod sort_bench;
 pub mod sortbuf;
 pub mod spool;
 pub mod toast_writer;
+#[cfg(feature = "unit_probe")]
+mod unit_probe;
 pub mod worker_pool;
 
 pgrx::pg_module_magic!(name, version);
@@ -56,7 +61,7 @@ macro_rules! pg_function_info_v1 {
 #[pg_guard]
 #[no_mangle]
 pub unsafe extern "C-unwind" fn ppbl_load(fcinfo: pg_sys::FunctionCallInfo) -> pg_sys::Datum {
-    // one try around the whole call: an ERROR of libpgbulkload's unwinds the Rust frames
+    // one try around the whole call: a PostgreSQL ERROR unwinds the Rust frames
     match pg::pgtry::try_pg(|| options::ppbl_load(pg::srf::Call::from_raw(fcinfo))) {
         Ok(datum) => datum,
         Err(caught) => caught.rethrow(),
@@ -87,6 +92,9 @@ pub unsafe extern "C-unwind" fn LoadCsvWorkerMain(ctx: *mut pg::bgworker::Worker
 mod probe_exports {
     use super::*;
     use crate::pg::bgworker::WorkerContext;
+
+    #[cfg(feature = "unit_probe")]
+    include!("unit_probe/exports.rs");
 
     #[pg_guard]
     #[no_mangle]

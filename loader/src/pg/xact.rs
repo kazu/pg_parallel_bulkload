@@ -15,6 +15,14 @@ pub struct Snapshot(pg_sys::Snapshot);
 pub struct ProcAddr(usize);
 
 impl ProcAddr {
+    /// Restore a PGPROC address saved in shared memory by `my_proc().raw()`.
+    ///
+    /// # Safety
+    /// `raw` must be a live PGPROC address from this PostgreSQL cluster.
+    pub(crate) unsafe fn from_usize(raw: usize) -> ProcAddr {
+        ProcAddr(raw)
+    }
+
     pub(crate) fn raw(self) -> usize {
         self.0
     }
@@ -149,7 +157,7 @@ impl Snapshot {
     /// `RestoreTransactionSnapshot(snapshot, leader)`.
     pub fn restore_as_transaction_snapshot(self, leader: ProcAddr) {
         // SAFETY: the leader's PGPROC is in shared memory for the cluster's life.
-        unsafe { pg_sys::RestoreTransactionSnapshot(self.0, leader.0 as *mut std::ffi::c_void) }
+        unsafe { pg_sys::RestoreTransactionSnapshot(self.0, leader.0 as *mut pg_sys::PGPROC) }
     }
 
     pub fn push_active(self) {

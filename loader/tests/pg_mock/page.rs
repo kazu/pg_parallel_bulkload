@@ -79,7 +79,7 @@ pub unsafe extern "C-unwind" fn PageGetFreeSpace(page: pg_sys::Page) -> usize {
 #[no_mangle]
 pub unsafe extern "C-unwind" fn PageAddItemExtended(
     page: pg_sys::Page,
-    item: pg_sys::Item,
+    item: *const std::ffi::c_void,
     size: usize,
     offset_number: pg_sys::OffsetNumber,
     flags: c_int,
@@ -175,7 +175,7 @@ pub unsafe extern "C-unwind" fn PageIndexTupleDelete(
 pub unsafe extern "C-unwind" fn PageIndexTupleOverwrite(
     page: pg_sys::Page,
     offnum: pg_sys::OffsetNumber,
-    newtup: pg_sys::Item,
+    newtup: *const std::ffi::c_void,
     newsize: usize,
 ) -> bool {
     // SAFETY: as PageIndexTupleDelete; `newtup` holds `newsize` bytes.

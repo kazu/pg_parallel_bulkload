@@ -39,7 +39,9 @@
 //! (as above).
 
 use std::ffi::CString;
+use std::ops::Deref;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use pgrx::pg_sys::INVALID_PROC_NUMBER;
@@ -149,6 +151,21 @@ pub struct WriteStats {
 unsafe impl Pod for BlockAllocator {}
 
 impl BlockAllocator {
+    /// A backend-local allocator uses the same extent and WAL protocol as
+    /// the shared allocator, without a shared-memory segment.
+    pub fn local(
+        first_block: BlockNumber,
+        extent_blocks: u32,
+        log_first_page: bool,
+    ) -> Arc<BlockAllocator> {
+        assert!(extent_blocks > 0);
+        // SAFETY: BlockAllocator is Pod and its atomics, latch address, and
+        // page image all accept zero as their initial representation.
+        let mut alloc: BlockAllocator = unsafe { std::mem::zeroed() };
+        alloc.init(first_block, extent_blocks, latch::mine(), log_first_page);
+        Arc::new(alloc)
+    }
+
     /// `InitBlockAllocator`.
     pub fn init(
         &mut self,
@@ -199,6 +216,12 @@ impl BlockAllocator {
     /// it did anything; the caller then wakes the writers.
     pub fn serve(&self, lsf: &LoadStatusFile, locator: RelFileLocator) -> bool {
         let claimed = self.next_extent.load(Ordering::Acquire) * self.extent_blocks as u64;
+        self.serve_until(lsf, locator, claimed)
+    }
+
+    /// The local writer's last extent may contain fewer than extent_blocks
+    /// pages. Its loadstatus file covers only the pages it actually writes.
+    fn serve_until(&self, lsf: &LoadStatusFile, locator: RelFileLocator, claimed: u64) -> bool {
         let mut served = false;
         if claimed > self.covered.load(Ordering::Acquire) {
             lsf.extend(claimed as BlockNumber);
@@ -253,6 +276,50 @@ pub struct Stamp {
     pub cid: CommandId,
 }
 
+/// Parallel writers borrow leader state; a local writer owns the same state.
+enum WriterStateRef<'a, T> {
+    Borrowed(&'a T),
+    Owned(Arc<T>),
+}
+
+impl<'a, T> Clone for WriterStateRef<'a, T> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Borrowed(value) => Self::Borrowed(*value),
+            Self::Owned(value) => Self::Owned(value.clone()),
+        }
+    }
+}
+
+impl<T> Deref for WriterStateRef<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        match self {
+            Self::Borrowed(value) => value,
+            Self::Owned(value) => value.as_ref(),
+        }
+    }
+}
+
+/// The loadstatus file is shared by reference with a parallel leader, or
+/// owned by one backend. It is never shared between threads.
+enum LoadStatusRef<'a> {
+    Borrowed(&'a LoadStatusFile),
+    Owned(Box<LoadStatusFile>),
+}
+
+impl Deref for LoadStatusRef<'_> {
+    type Target = LoadStatusFile;
+
+    fn deref(&self) -> &LoadStatusFile {
+        match self {
+            Self::Borrowed(value) => value,
+            Self::Owned(value) => value.as_ref(),
+        }
+    }
+}
+
 /// One process's writer: the extent being filled, page by page.
 pub struct DirectWriter<'a> {
     /// the leader's view of the relation's storage: a worker's own relcache
@@ -260,7 +327,7 @@ pub struct DirectWriter<'a> {
     locator: RelFileLocator,
     backend: pgrx::pg_sys::ProcNumber,
     stamp: Stamp,
-    alloc: &'a BlockAllocator,
+    alloc: WriterStateRef<'a, BlockAllocator>,
     /// fillfactor reserve, as pg_bulkload
     target_free: usize,
     /// alloc.extent_blocks pages
@@ -272,7 +339,10 @@ pub struct DirectWriter<'a> {
     /// the open segment file and its number
     fd: Option<(Fd, BlockNumber)>,
     /// the leader's own writer serves the allocator itself
-    lsf: Option<&'a LoadStatusFile>,
+    lsf: Option<LoadStatusRef<'a>>,
+    /// Local DIRECT matches pg_bulkload's partial last flush; parallel
+    /// workers keep writing complete extents so their ranges have no holes.
+    exact_final_extent: bool,
 }
 
 impl<'a> DirectWriter<'a> {
@@ -283,23 +353,34 @@ impl<'a> DirectWriter<'a> {
         stamp: Stamp,
         alloc: &'a BlockAllocator,
     ) -> DirectWriter<'a> {
+        Self::open_with_allocator(rel, locator, stamp, WriterStateRef::Borrowed(alloc))
+    }
+
+    fn open_with_allocator(
+        rel: &Rel,
+        locator: RelFileLocator,
+        stamp: Stamp,
+        alloc: WriterStateRef<'a, BlockAllocator>,
+    ) -> DirectWriter<'a> {
+        let extent_blocks = alloc.extent_blocks as usize;
         DirectWriter {
             locator,
             backend: rel.get_backend(),
             stamp,
             alloc,
             target_free: rel.target_page_free_space(),
-            buffer: vec![Block::ZERO; alloc.extent_blocks as usize],
+            buffer: vec![Block::ZERO; extent_blocks],
             extent_start: None,
             cur: 0,
             fd: None,
             lsf: None,
+            exact_final_extent: false,
         }
     }
 
     /// The leader's own writer: serve the allocator instead of waiting for the leader.
     pub fn set_loadstatus(&mut self, lsf: &'a LoadStatusFile) {
-        self.lsf = Some(lsf);
+        self.lsf = Some(LoadStatusRef::Borrowed(lsf));
     }
 
     /// Close the segment file without fsync: the leader syncs it
@@ -354,12 +435,17 @@ impl<'a> DirectWriter<'a> {
         }
     }
 
-    /// Write the whole current extent: pages [0, cur] carry tuples, the rest
-    /// are written as empty initialised pages so the relation has no holes.
-    fn flush_extent(&mut self) {
-        let alloc = self.alloc;
+    /// Write the current extent. Parallel writers initialize and write its
+    /// unused pages so their disjoint ranges have no holes. The local writer
+    /// writes only occupied pages in its final extent, as pg_bulkload does.
+    fn flush_extent(&mut self, final_extent: bool) {
+        let alloc = self.alloc.clone();
         let extent_start = self.extent_start.expect("an extent to flush");
-        let nblocks = alloc.extent_blocks as usize;
+        let nblocks = if final_extent && self.exact_final_extent {
+            self.cur + 1
+        } else {
+            alloc.extent_blocks as usize
+        };
         let end = (extent_start + nblocks as BlockNumber - alloc.first_block) as u64;
         let first = extent_start == alloc.first_block;
         for page in &mut self.buffer[self.cur + 1..nblocks] {
@@ -377,9 +463,13 @@ impl<'a> DirectWriter<'a> {
         while alloc.covered.load(Ordering::Acquire) < end
             || alloc.first_page_state.load(Ordering::Acquire) == FIRST_PAGE_REQUESTED
         {
-            match self.lsf {
+            match &self.lsf {
                 Some(lsf) => {
-                    alloc.serve(lsf, self.locator);
+                    if final_extent && self.exact_final_extent {
+                        alloc.serve_until(lsf, self.locator, end);
+                    } else {
+                        alloc.serve(lsf, self.locator);
+                    }
                 }
                 None => latch::wait_mine(Some(10)),
             }
@@ -410,7 +500,7 @@ impl<'a> DirectWriter<'a> {
         match self.extent_start {
             Some(_) if self.cur + 1 < self.alloc.extent_blocks as usize => self.cur += 1,
             Some(_) => {
-                self.flush_extent();
+                self.flush_extent(false);
                 self.extent_start = Some(self.alloc.claim_extent());
                 self.cur = 0;
             }
@@ -446,12 +536,56 @@ impl<'a> DirectWriter<'a> {
         page.set_item_ctid(offnum, tuple.tid());
     }
 
-    /// `CloseDirectWriter`: the last extent is written out whole.
-    pub fn close(mut self) {
+    /// Finish the last extent and close the segment. This can be retried as
+    /// abort after a caught PostgreSQL error because the writer remains owned.
+    pub fn finish(&mut self) {
         if self.extent_start.is_some() {
-            self.flush_extent();
+            self.flush_extent(true);
+            self.extent_start = None;
         }
         self.close_segment();
+    }
+
+    /// The block after the last tuple-bearing page, before a final flush.
+    pub fn written_end(&self) -> BlockNumber {
+        self.extent_start
+            .map(|start| start + self.cur as BlockNumber + 1)
+            .unwrap_or_else(|| self.alloc.end())
+    }
+
+    /// Discard a partial extent after an error. Earlier flushed extents still
+    /// need their segment files synced before the loadstatus file is removed.
+    pub fn abort(&mut self) {
+        self.extent_start = None;
+        self.close_segment();
+    }
+
+    /// `CloseDirectWriter`: flush the last extent and close its segment.
+    pub fn close(mut self) {
+        self.finish();
+    }
+}
+
+impl DirectWriter<'static> {
+    /// The single backend owns both objects while the writer is active.
+    pub fn open_owned(
+        rel: &Rel,
+        locator: RelFileLocator,
+        stamp: Stamp,
+        alloc: Arc<BlockAllocator>,
+    ) -> DirectWriter<'static> {
+        let mut writer =
+            Self::open_with_allocator(rel, locator, stamp, WriterStateRef::Owned(alloc));
+        writer.exact_final_extent = true;
+        writer
+    }
+
+    pub fn set_owned_loadstatus(&mut self, lsf: Box<LoadStatusFile>) {
+        self.lsf = Some(LoadStatusRef::Owned(lsf));
+    }
+
+    pub fn owned_loadstatus(&self) -> &LoadStatusFile {
+        self.lsf.as_ref().expect("local loadstatus file")
     }
 }
 

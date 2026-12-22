@@ -24,7 +24,7 @@ def main [source: path, destination: path, variant: string] {
     }
     for crate in [ring loader] {
         mkdir ($dest | path join $crate)
-        for name in [Cargo.toml build.rs src tests bench benches examples ppbl.control ppbl--0.8.0.sql] {
+        for name in [Cargo.toml build.rs src tests bench benches examples ppbl.control ppbl--0.11.0.sql] {
             let p = ($source | path join $crate $name)
             if ($p | path exists) { cp -r $p ($dest | path join $crate) }
         }

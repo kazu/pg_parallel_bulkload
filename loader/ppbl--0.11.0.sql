@@ -1,4 +1,4 @@
-\echo Use "CREATE EXTENSION ppbl CASCADE" to load this file. \quit
+\echo Use "CREATE EXTENSION ppbl" to load this file. \quit
 
 CREATE FUNCTION load(
     IN options text[], OUT skip bigint, OUT count bigint, OUT parse_errors bigint,

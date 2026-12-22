@@ -127,11 +127,21 @@ DO $$ BEGIN
   IF (SELECT count(*) FROM direct.bad) <> 0 THEN
     RAISE EXCEPTION 'a cancelled load must not leave rows';
   END IF;
+  IF (SELECT count(*) FROM pg_ls_dir('/dev/shm') AS f WHERE f LIKE 'PostgreSQL.%') <>
+     (SELECT n FROM shm_at_start) THEN
+    RAISE EXCEPTION 'a cancelled load leaked a dynamic shared memory segment';
+  END IF;
 END $$;
 BEGIN;
 SELECT * FROM direct.load('direct.bad', :'path', NULL, 1, 64, 16, 1048576);
 COMMIT;
 SELECT count(*) AS rows_after_recovery FROM direct.bad;
+DO $$ BEGIN
+  IF EXISTS (SELECT * FROM direct.bad EXCEPT ALL SELECT * FROM direct.reference)
+     OR EXISTS (SELECT * FROM direct.reference EXCEPT ALL SELECT * FROM direct.bad) THEN
+    RAISE EXCEPTION 'load after cancelled workers differs from COPY';
+  END IF;
+END $$;
 
 -- PARSE_ERRORS: rows that fail conversion are rejected and counted; beyond
 -- the limit the reader stops and what was read so far is loaded (the rest of

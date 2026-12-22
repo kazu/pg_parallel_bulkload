@@ -73,7 +73,7 @@ impl Collator {
                     out.as_mut_ptr().add(start) as *mut c_char,
                     room,
                     data.as_ptr() as *const c_char,
-                    data.len() as isize,
+                    data.len() as _,
                     self.locale,
                 )
             };

@@ -1,0 +1,6 @@
+services:
+  db:
+    image: ${PPBL_BASE_IMAGE:-ppbl-t4:050-oracle-probe}
+    network_mode: none
+    volumes:
+      - ../../loader/bench:/unit-bench:ro

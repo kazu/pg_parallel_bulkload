@@ -116,7 +116,7 @@ impl Duplicates {
 
     /// Delete the heap row at `tid`, write it to the bad file and report it (`remove_duplicate`).
     fn remove(&mut self, heap: &Rel, tid: ItemPointerData, index: IndexRel) {
-        if let Some(text) = btree::delete_heap_row(heap, tid) {
+        if let Some(record) = btree::delete_heap_row_bytes(heap, tid) {
             if let Some(path) = &self.dup_badfile {
                 if self.dup_fp.is_none() {
                     let cpath = CString::new(path.as_str()).expect("no NUL in the path");
@@ -129,7 +129,7 @@ impl Duplicates {
                     }
                 }
                 let fp = self.dup_fp.as_ref().expect("an open bad file");
-                if !fp.write_all(text.as_bytes()) || !fp.put_byte(b'\n') || !fp.flush() {
+                if !fp.write_all(&record) || !fp.put_byte(b'\n') || !fp.flush() {
                     error::raise_file(
                         fd::last_errno(),
                         format!("could not write parse badfile \"{path}\""),

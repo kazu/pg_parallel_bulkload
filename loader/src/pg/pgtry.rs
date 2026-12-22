@@ -167,8 +167,9 @@ impl Caught {
 /// caller keeps values with destructors out of those frames and does any
 /// cleanup in the `Err` arm, as pg_bulkload's `PG_CATCH` blocks do.  The
 /// crate keeps that rule by calling unguarded C only inside a try whose
-/// skipped frames hold no such value: the slot try of `load::Run::run_slots`
-/// and the exchange try of `run_exchange`, the leader's response try and
+/// skipped frames hold no such value: the reader and probe tries for BINARY
+/// tuple formation, the slot try of `load::Run::run_slots`, the exchange try of
+/// `run_exchange`, the leader's response try and
 /// FILTER try in `serve_requests`, and the build try of
 /// `btbuild::merge_build` (whose page states live above it); every other C
 /// call goes through pgrx's boundary and arrives as a panic.

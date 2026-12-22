@@ -81,7 +81,7 @@ pub extern "C-unwind" fn SearchSysCache(
     _key4: Datum,
 ) -> pg_sys::HeapTuple {
     let oid = key1.value() as u32;
-    match cache_id as u32 {
+    match cache_id {
         pg_sys::SysCacheIdentifier::PROCOID if oid == KEEP => catalog_tuple(proc()),
         pg_sys::SysCacheIdentifier::LANGOID if oid == PLPGSQL => {
             catalog_tuple(pg_sys::FormData_pg_language {
@@ -194,6 +194,14 @@ pub extern "C-unwind" fn pg_detoast_datum(datum: *mut pg_sys::varlena) -> *mut p
 }
 
 #[no_mangle]
+#[allow(non_snake_case)]
+pub unsafe extern "C-unwind" fn DatumGetHeapTupleHeader(
+    datum: Datum,
+) -> *mut pg_sys::HeapTupleHeaderData {
+    pg_detoast_datum(datum.cast_mut_ptr::<pg_sys::varlena>()).cast()
+}
+
+#[no_mangle]
 pub extern "C-unwind" fn BeginInternalSubTransaction(_name: *const c_char) {}
 
 #[no_mangle]
@@ -203,6 +211,9 @@ pub extern "C-unwind" fn ReleaseCurrentSubTransaction() {}
 pub extern "C-unwind" fn SubTransactionIsActive(_subxid: pg_sys::SubTransactionId) -> bool {
     false
 }
+
+#[no_mangle]
+pub static mut pgstat_track_functions: std::ffi::c_int = 0;
 
 #[no_mangle]
 pub extern "C-unwind" fn pgstat_init_function_usage(

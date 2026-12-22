@@ -9,7 +9,7 @@ use ppbl_ring::runfile::INDEX_SIZE_MASK;
 
 use super::memory::Context;
 use super::relation::{Rel, RelFileLocator};
-use super::tuple::{Datum, TupDesc};
+use super::tuple::{Datum, TupDesc, Tuple};
 
 pub use super::index::IndexRel;
 pub use super::tuple::ItemPointerData;
@@ -677,10 +677,10 @@ impl BulkPage {
         unsafe { std::ptr::write_bytes(self.0.as_ptr() as *mut u8, 0, BLCKSZ) }
     }
 
-    /// `PageSetChecksumInplace(page, blkno)`.
+    /// `PageSetChecksum(page, blkno)`.
     pub fn set_checksum_inplace(&mut self, blkno: BlockNumber) {
         // SAFETY: an initialised page.
-        unsafe { super::raw::PageSetChecksumInplace(self.page(), blkno) }
+        unsafe { super::raw::PageSetChecksum(self.page(), blkno) }
     }
 
     pub fn page(&self) -> pg_sys::Page {
@@ -815,13 +815,8 @@ impl BulkPage {
     pub fn add_item(&mut self, item: &[u8], off: OffsetNumber) -> bool {
         // SAFETY: an initialised page; `item` is read for its length.
         unsafe {
-            super::raw::PageAddItemExtended(
-                self.page(),
-                item.as_ptr() as pg_sys::Item,
-                item.len(),
-                off,
-                0,
-            ) != pg_sys::InvalidOffsetNumber
+            super::raw::PageAddItemExtended(self.page(), item.as_ptr().cast(), item.len(), off, 0)
+                != pg_sys::InvalidOffsetNumber
         }
     }
 
@@ -832,7 +827,7 @@ impl BulkPage {
         unsafe {
             super::raw::PageAddItemExtended(
                 self.page(),
-                item.as_ptr() as pg_sys::Item,
+                item.as_ptr().cast(),
                 item.len(),
                 P_HIKEY,
                 pg_sys::PAI_OVERWRITE as i32,
@@ -844,12 +839,7 @@ impl BulkPage {
     pub fn overwrite_item(&mut self, off: OffsetNumber, itup: IndexTuple) -> bool {
         // SAFETY: an allocated line pointer and a live tuple.
         unsafe {
-            super::raw::PageIndexTupleOverwrite(
-                self.page(),
-                off,
-                itup.raw() as pg_sys::Item,
-                itup.size(),
-            )
+            super::raw::PageIndexTupleOverwrite(self.page(), off, itup.raw().cast(), itup.size())
         }
     }
 
@@ -979,7 +969,7 @@ impl OldIndex {
                 // at every page, no buffer held, as _bt_readnextpage
                 pgrx::check_for_interrupts!();
                 let buffer = pg_sys::ReadBuffer(self.index.raw(), blkno);
-                pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_SHARE as i32);
+                pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_SHARE as _);
                 self.page = pg_sys::BufferGetPage(buffer).cast();
                 self.buffer = Some(buffer);
             }
@@ -1112,19 +1102,31 @@ pub fn heap_is_visible(heap: &Rel, tid: ItemPointerData) -> bool {
     }
 }
 
-/// The heap row at `tid` as pg_bulkload's `tuple_to_cstring` prints it, if the
+/// The heap row at `tid` in pg_bulkload's duplicate bad-file format, if the
 /// line pointer is normal (`remove_duplicate`'s look at the page); then
 /// `simple_heap_delete`.  `None` when the row is not there.
 pub fn delete_heap_row(heap: &Rel, tid: ItemPointerData) -> Option<String> {
+    delete_heap_row_with_record(heap, tid, Tuple::format_bulkload_record)
+}
+
+pub(crate) fn delete_heap_row_bytes(heap: &Rel, tid: ItemPointerData) -> Option<Vec<u8>> {
+    delete_heap_row_with_record(heap, tid, Tuple::format_bulkload_record_bytes)
+}
+
+fn delete_heap_row_with_record<T>(
+    heap: &Rel,
+    tid: ItemPointerData,
+    format_record: impl FnOnce(Tuple, TupDesc) -> T,
+) -> Option<T> {
     // SAFETY: a buffer of the heap, locked while the page is read; the tuple
     // text is made while the lock is held and the row deleted after.
     unsafe {
         let buffer = pg_sys::ReadBuffer(heap.raw(), block_number(tid));
-        pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_SHARE as i32);
+        pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_SHARE as _);
         let page = pg_sys::BufferGetPage(buffer);
         let itemid = pg_sys::PageGetItemId(page, tid.ip_posid);
         let normal = (*itemid).lp_flags() == pg_sys::LP_NORMAL;
-        let mut text = None;
+        let mut record = None;
         if normal {
             let mut tuple = pg_sys::HeapTupleData {
                 t_len: (*itemid).lp_len(),
@@ -1132,16 +1134,14 @@ pub fn delete_heap_row(heap: &Rel, tid: ItemPointerData) -> Option<String> {
                 t_tableOid: pg_sys::Oid::INVALID,
                 t_data: pg_sys::PageGetItem(page, itemid) as pg_sys::HeapTupleHeader,
             };
-            let s = crate::bulkload::tuple_to_cstring((*heap.raw()).rd_att, &mut tuple);
-            text = Some(std::ffi::CStr::from_ptr(s).to_string_lossy().into_owned());
-            pg_sys::pfree(s.cast());
+            let desc = TupDesc::from_raw((*heap.raw()).rd_att);
+            record = Some(format_record(Tuple::from_raw(&mut tuple), desc));
         }
-        pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_UNLOCK as i32);
+        pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_UNLOCK as _);
         if normal {
-            let mut tid = tid;
-            pg_sys::simple_heap_delete(heap.raw(), &mut tid);
+            pg_sys::simple_heap_delete(heap.raw(), &tid);
         }
         pg_sys::ReleaseBuffer(buffer);
-        text
+        record
     }
 }

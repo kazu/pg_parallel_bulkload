@@ -73,8 +73,11 @@ fn set_lsn(page: pg_sys::Page, lsn: pg_sys::XLogRecPtr) {
     unsafe {
         let h = page.cast::<pg_sys::PageHeaderData>();
         (*h).pd_lsn = pg_sys::PageXLogRecPtr {
-            xlogid: (lsn >> 32) as u32,
-            xrecoff: lsn as u32,
+            lsn: if cfg!(target_endian = "little") {
+                lsn.rotate_left(32)
+            } else {
+                lsn
+            },
         };
     }
 }
@@ -293,12 +296,19 @@ pub extern "C-unwind" fn WaitLatch(
 }
 
 #[no_mangle]
-pub extern "C-unwind" fn ResetLatch(_latch: *mut pg_sys::Latch) {}
+pub extern "C-unwind" fn ResetLatch(latch: *mut pg_sys::Latch) {
+    if !latch.is_null() {
+        unsafe { (&raw mut (*latch).is_set).write_volatile(0) };
+    }
+}
 
 #[no_mangle]
 pub extern "C-unwind" fn SetLatch(latch: *mut pg_sys::Latch) {
     super::steps::record(super::steps::Step::Woke);
     super::mq::diagnostic_latch_wake(latch);
+    if !latch.is_null() {
+        unsafe { (&raw mut (*latch).is_set).write_volatile(1) };
+    }
 }
 
 /// The callbacks before_shmem_exit registered in this process and their

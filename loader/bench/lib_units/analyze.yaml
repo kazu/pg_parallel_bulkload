@@ -1,0 +1,11 @@
+services:
+  analyze:
+    image: ghcr.io/nushell/nushell@sha256:a469e4e41987433d8a1bf5e7d3148ff620bf7eeeb9d27cdfa1e58bbaedd60881
+    entrypoint: [nu]
+    working_dir: /unit-bench/lib_units
+    network_mode: none
+    ulimits:
+      as: 4294967296
+    volumes:
+      - ../../bench:/unit-bench:ro
+      - ${UNIT_RESULTS_DIR:-../../../tmp/unit-bench-results}:/results

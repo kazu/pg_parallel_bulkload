@@ -1,5 +1,5 @@
 //! The SQL entry point: `ppbl_load(text[])` takes pg_bulkload's option array
-//! and returns the same row as `pgbulkload.pg_bulkload()`.  libpgbulkload's
+//! and returns the same row as `pgbulkload.pg_bulkload()`.  The Rust
 //! Reader and Writer parse and validate every option (ReaderParam,
 //! WriterParam, ReaderInit), the target is checked and truncated the same
 //! way (VerifyTarget, TruncateTable), and the load runs on the parallel path
@@ -32,9 +32,9 @@
 //! INDEX_STATS (NO: YES logs, after the stage line, what the workers spent
 //! sorting and writing the runs of each of the table's indexes).
 //!
-//! TYPE = FUNCTION and TUPLE keep pg_bulkload's sequential path, since their
+//! TYPE = FUNCTION and TUPLE use the sequential path, since their
 //! rows are made by a function in this backend (notes/T4.md 5).  WRITER =
-//! BUFFERED inserts through pg_bulkload's BufferedWriter in this backend while
+//! BUFFERED inserts through the Rust BufferedWriter in this backend while
 //! the workers parse (notes/T4.md 9).
 
 use std::path::PathBuf;
@@ -66,14 +66,14 @@ use crate::pg::os;
 use crate::pg::pgtry::try_pg;
 use crate::pg::relation::{Oid, Rel, ACCESS_EXCLUSIVE_LOCK, NO_LOCK};
 use crate::pg::srf::{Call, Datum};
-use crate::pg::tuple::Tuple;
+use crate::pg::tuple::{TupDesc, Tuple};
 
-const MAXPGPATH: usize = 1024;
+pub(crate) const MAXPGPATH: usize = 1024;
 const INFO: i32 = pgrx::pg_sys::INFO as i32;
 
 /// pg_bulkload's CompareKeyword (lib/pg_strutil.c, not exported): case does
 /// not matter and '-', '_' and ' ' are the same character.
-fn keyword_is(keyword: &str, name: &str) -> bool {
+pub(crate) fn keyword_is(keyword: &str, name: &str) -> bool {
     let sep = |c: u8| c == b'-' || c == b'_' || c == b' ';
     let (k, n) = (keyword.as_bytes(), name.as_bytes());
     k.len() == n.len()
@@ -87,7 +87,7 @@ fn keyword_is(keyword: &str, name: &str) -> bool {
 }
 
 /// pg_bulkload's ParseInt64 (not exported): INFINITE and a lower bound.
-fn parse_int64(value: &str, min_value: i64) -> i64 {
+pub(crate) fn parse_int64(value: &str, min_value: i64) -> i64 {
     if value.eq_ignore_ascii_case("INFINITE") {
         return i64::MAX;
     }
@@ -124,7 +124,7 @@ fn parse_level(value: &str) -> i32 {
 }
 
 /// `ASSERT_ONCE`.
-fn assert_once(unset: bool, keyword: &str) {
+pub(crate) fn assert_once(unset: bool, keyword: &str) {
     if !unset {
         error::raise(
             PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE,
@@ -142,7 +142,7 @@ fn seconds_between(from: (i64, i64), to: (i64, i64)) -> f64 {
 }
 
 /// pg_bulkload's timeval_to_cstring (lib/bulkload.c), which the library keeps static.
-fn timeval_to_cstring(tv: (i64, i64)) -> String {
+pub(crate) fn timeval_to_cstring(tv: (i64, i64)) -> String {
     // (POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE) * SECS_PER_DAY
     const EPOCH_DIFF: i64 = 946_684_800;
     let tz = (tv.0 - EPOCH_DIFF) * 1_000_000 + tv.1;
@@ -152,10 +152,7 @@ fn timeval_to_cstring(tv: (i64, i64)) -> String {
 /// The default LOGFILE, PARSE_BADFILE and DUPLICATE_BADFILE of pg_bulkload's
 /// ParseOptions (lib/bulkload.c, static there):
 /// $PGDATA/pg_bulkload/YYYYMMDDHHMISS_{db}_{nsp}_{tbl}.{log|prs.{ext}|dup.csv}
-fn default_file_names(rd: &bl::Reader, wt: &bl::Writer, tm: i64) {
-    if rd.logfile().is_some() && rd.parse_badfile().is_some() && wt.dup_badfile().is_some() {
-        return;
-    }
+pub(crate) fn default_file_base(relid: Oid, tm: i64) -> String {
     let cwd = match std::env::current_dir() {
         Ok(d) => d.to_string_lossy().into_owned(),
         Err(e) => error::internal(format!(
@@ -163,18 +160,26 @@ fn default_file_names(rd: &bl::Reader, wt: &bl::Writer, tm: i64) {
             error::strerror(e.raw_os_error().unwrap_or(0))
         )),
     };
-    let mut path = format!(
-        "{cwd}/{}/{}{}_{}_{}.",
-        bl::LSF_DIR,
-        os::local_timestamp(tm),
-        fmgr::current_database_name(),
-        fmgr::rel_namespace_name(wt.relid()),
-        fmgr::rel_name(wt.relid())
-    );
+    let mut path = format!("{cwd}/{}/{}", bl::LSF_DIR, os::local_timestamp(tm));
+    if relid != Oid::INVALID {
+        path.push_str(&format!(
+            "{}_{}_{}.",
+            fmgr::current_database_name(),
+            fmgr::rel_namespace_name(relid),
+            fmgr::rel_name(relid)
+        ));
+    }
     if path.len() >= MAXPGPATH {
         error::internal("default loader output file name is too long");
     }
-    path = fmgr::canonicalize_path(&path);
+    fmgr::canonicalize_path(&path)
+}
+
+fn default_file_names(rd: &bl::Reader, wt: &bl::Writer, tm: i64) {
+    if rd.logfile().is_some() && rd.parse_badfile().is_some() && wt.dup_badfile().is_some() {
+        return;
+    }
+    let path = default_file_base(wt.relid(), tm);
     let too_long = |name: &str, what: &str| {
         if name.len() >= MAXPGPATH {
             error::internal(format!("default {what} file name is too long"));
@@ -206,8 +211,8 @@ fn default_file_names(rd: &bl::Reader, wt: &bl::Writer, tm: i64) {
     bl::validate_lsf_directory();
 }
 
-/// A load through pg_bulkload's writer (`load`, its options as the ERROR names
-/// them): an ERROR, before a row is read, when pg_bulkload's index build at
+/// A load through the Rust writer (`load`, its options as the ERROR names
+/// them): an ERROR, before a row is read, when its index build at
 /// the writer's close would merge into an INCLUDE index (lib/pg_btree.c
 /// `_bt_mergebuild`, for a valid B-tree index with a leaf to read, or a unique
 /// one with DUPLICATE_ERRORS above 0).  That merge compares the INCLUDE
@@ -247,7 +252,7 @@ fn refuse_include_merge(rel: &Rel, max_dup_errors: i64, truncate: bool, load: &s
     indexes.close();
 }
 
-/// TYPE = FUNCTION: pg_bulkload's RunBulkLoad writes through its own DIRECT
+/// TYPE = FUNCTION: the Rust RunBulkLoad writes through its own DIRECT
 /// or BUFFERED writer (MULTI_PROCESS: in a second backend, TYPE = TUPLE), and
 /// both build the indexes at the close the same way (lib/writer_direct.c and
 /// writer_buffered.c, SpoolerOpen): `refuse_include_merge`, before RunBulkLoad,
@@ -375,7 +380,7 @@ pub fn ppbl_load(call: Call) -> Datum {
         if type_.is_some_and(|t| t.eq_ignore_ascii_case("FUNCTION")) {
             refuse_function_include_merge(&defs, writer);
         }
-        return bl::run_bulk_load(call);
+        return bl::special::run(call, &defs, tupdesc, ru0);
     }
     let wt = bl::Writer::create(writer);
     let rd = bl::Reader::create(type_);
@@ -669,37 +674,67 @@ pub fn ppbl_load(call: Call) -> Datum {
     rd.dump_params();
     wt.dump_params();
     bl::logger::log(INFO, "\n");
-    let attempt = try_pg(|| {
-        let mut res = load::load_direct(&rel, &opts);
-        // the closes raise too (index build, duplicates): inside, so the LOGFILE gets the message
-        if let Some(w) = &opts.writer {
-            let ret = w.close(false); // builds the indexes, resolves the duplicates
-            res.dup_new = ret.num_dup_new;
-            res.dup_old = ret.num_dup_old;
-        }
-        let skip = rd.close(false);
-        (res, skip)
-    });
-    let (res, skip) = match attempt {
+    let (res, skip) = with_logged_attempt(
+        || {
+            let mut res = load::load_direct(&rel, &opts);
+            // the closes raise too (index build, duplicates): inside, so the LOGFILE gets the message
+            if let Some(w) = &opts.writer {
+                let ret = w.close(false); // builds the indexes, resolves the duplicates
+                res.dup_new = ret.num_dup_new;
+                res.dup_old = ret.num_dup_old;
+            }
+            let skip = rd.close(false);
+            (res, skip)
+        },
+        || wt.abort(),
+    );
+    rel.close(NO_LOCK);
+
+    let loaded = res.rows as i64 - res.dup_new;
+    finish_report(
+        tupdesc,
+        ReportStart(ru0, &start),
+        skip,
+        loaded,
+        res.parse_errors as i64,
+        res.dup_new,
+        res.dup_old,
+    )
+}
+
+pub(crate) fn with_logged_attempt<T>(f: impl FnOnce() -> T, on_error: impl FnOnce()) -> T {
+    match try_pg(f) {
         Ok(v) => v,
         Err(caught) => {
             // printf's "%s" of a NULL message, as the C code's LoggerLog wrote it
             let mut line = caught.message().unwrap_or(b"(null)").to_vec();
             line.push(b'\n');
             bl::logger::log_bytes(INFO, &line);
+            on_error();
             bl::logger::close(); // the abort closes the FILE; a later LoggerLog must not find it
             caught.rethrow()
         }
-    };
-    rel.close(NO_LOCK);
+    }
+}
 
+pub(crate) struct ReportStart<'a>(pub RUsage, pub &'a str);
+
+pub(crate) fn finish_report(
+    tupdesc: TupDesc,
+    started: ReportStart<'_>,
+    skip: i64,
+    loaded: i64,
+    parse_errors: i64,
+    dup_new: i64,
+    dup_old: i64,
+) -> Datum {
+    let ReportStart(ru0, start) = started;
     let ru1 = RUsage::now();
-    let loaded = res.rows as i64 - res.dup_new;
     bl::logger::log(
         INFO,
         &format!(
             "\n  {skip} Rows skipped.\n  {loaded} Rows successfully loaded.\n  {} Rows not loaded due to parse errors.\n  {} Rows not loaded due to duplicate errors.\n  {} Rows replaced with new rows.\n\n",
-            res.parse_errors, res.dup_new, res.dup_old
+            parse_errors, dup_new, dup_old
         ),
     );
     let system = seconds_between(ru0.system(), ru1.system());
@@ -716,9 +751,9 @@ pub fn ppbl_load(call: Call) -> Datum {
     let values = [
         Datum::from(skip),
         Datum::from(loaded), // as pg_bulkload: loaded minus deleted again
-        Datum::from(res.parse_errors as i64),
-        Datum::from(res.dup_new),
-        Datum::from(res.dup_old),
+        Datum::from(parse_errors),
+        Datum::from(dup_new),
+        Datum::from(dup_old),
         Datum::from(system.to_bits()), // Float8GetDatum: the bits, by value
         Datum::from(user.to_bits()),
         Datum::from(elapsed.to_bits()),

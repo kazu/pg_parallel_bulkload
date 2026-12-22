@@ -8,9 +8,11 @@ services:
     build:
       context: ../..
       dockerfile: docker/parallel/Dockerfile
-      args: {}
+      args:
+        PPBL_BASE_IMAGE: ${PPBL_BASE_IMAGE:-postgres:19.0-bookworm}
     environment:
       POSTGRES_PASSWORD: t1-local-only
+      PGDATA: /var/lib/postgresql/19/docker
       POSTGRES_INITDB_ARGS: --data-checksums
     # the scripts (/bench, /parallel, /parity) are in the image, so the same
     # compose file runs against a remote docker context

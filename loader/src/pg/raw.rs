@@ -4,7 +4,7 @@
 //! boundary (`pg::pgtry`), as pg_bulkload's C does, instead of one per call.
 //! An ERROR inside them longjmps to the enclosing `pgtry::try_pg`.
 //!
-//! Every signature here is `pg_sys`'s for the same function.
+//! Signatures match the PostgreSQL 18 ABI.
 
 use pgrx::pg_sys::*;
 
@@ -20,6 +20,8 @@ unsafe extern "C-unwind" {
         values: *mut Datum,
         isnull: *mut bool,
     );
+    pub fn getTypeOutputInfo(type_: Oid, typ_output: *mut Oid, typ_is_varlena: *mut bool);
+    pub fn OidOutputFunctionCall(function_id: Oid, value: Datum) -> *mut ::core::ffi::c_char;
     pub fn heap_copytuple(tuple: HeapTuple) -> HeapTuple;
     pub fn heap_freetuple(htup: HeapTuple);
     pub fn heap_compute_data_size(
@@ -34,23 +36,33 @@ unsafe extern "C-unwind" {
         data: *mut ::core::ffi::c_char,
         data_size: Size,
         infomask: *mut u16,
-        bit: *mut bits8,
+        bit: *mut u8,
     );
     pub fn PageInit(page: Page, pageSize: Size, specialSize: Size);
     pub fn PageGetFreeSpace(page: Page) -> Size;
     pub fn PageAddItemExtended(
         page: Page,
-        item: Item,
+        item: *const ::core::ffi::c_void,
         size: Size,
         offsetNumber: OffsetNumber,
         flags: ::core::ffi::c_int,
     ) -> OffsetNumber;
-    pub fn PageSetChecksumInplace(page: Page, blkno: BlockNumber);
+    pub fn PageSetChecksum(page: Page, blkno: BlockNumber);
     pub fn ExecStoreHeapTuple(
         tuple: HeapTuple,
         slot: *mut TupleTableSlot,
         shouldFree: bool,
     ) -> *mut TupleTableSlot;
+    pub fn tuplestore_gettupleslot(
+        state: *mut Tuplestorestate,
+        forward: bool,
+        copy: bool,
+        slot: *mut TupleTableSlot,
+    ) -> bool;
+    pub fn ExecFetchSlotHeapTupleDatum(slot: *mut TupleTableSlot) -> Datum;
+    pub fn pg_detoast_datum(datum: *mut varlena) -> *mut varlena;
+    pub fn pgstat_init_function_usage(fcinfo: FunctionCallInfo, fcu: *mut PgStat_FunctionCallUsage);
+    pub fn pgstat_end_function_usage(fcu: *mut PgStat_FunctionCallUsage, finalize: bool);
     pub fn slot_getsomeattrs_int(slot: *mut TupleTableSlot, attnum: ::core::ffi::c_int);
     pub fn FormIndexDatum(
         indexInfo: *mut IndexInfo,
@@ -84,7 +96,7 @@ unsafe extern "C-unwind" {
     pub fn _bt_dedup_save_htid(state: BTDedupState, itup: IndexTuple) -> bool;
     pub fn _bt_form_posting(
         base: IndexTuple,
-        htids: ItemPointer,
+        htids: *const ItemPointerData,
         nhtids: ::core::ffi::c_int,
     ) -> IndexTuple;
     pub fn _bt_truncate(
@@ -96,7 +108,7 @@ unsafe extern "C-unwind" {
     pub fn PageIndexTupleOverwrite(
         page: Page,
         offnum: OffsetNumber,
-        newtup: Item,
+        newtup: *const ::core::ffi::c_void,
         newsize: Size,
     ) -> bool;
     pub fn smgr_bulk_get_buf(bulkstate: *mut BulkWriteState) -> BulkWriteBuffer;
@@ -111,6 +123,7 @@ unsafe extern "C-unwind" {
     pub fn errstart(elevel: ::core::ffi::c_int, domain: *const ::core::ffi::c_char) -> bool;
     pub fn errcode(sqlerrcode: ::core::ffi::c_int) -> ::core::ffi::c_int;
     pub fn errmsg(fmt: *const ::core::ffi::c_char, ...) -> ::core::ffi::c_int;
+    pub fn errdetail(fmt: *const ::core::ffi::c_char, ...) -> ::core::ffi::c_int;
     pub fn errhint(fmt: *const ::core::ffi::c_char, ...) -> ::core::ffi::c_int;
     pub fn errfinish(
         filename: *const ::core::ffi::c_char,

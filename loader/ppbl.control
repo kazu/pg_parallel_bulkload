@@ -1,6 +1,5 @@
 comment = 'Parallel bulk loading for PostgreSQL'
-default_version = '0.8.0'
+default_version = '0.11.0'
 module_pathname = '$libdir/ppbl'
 relocatable = false
 schema = 'ppbl'
-requires = 'pg_bulkload'

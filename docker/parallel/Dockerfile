@@ -1,44 +1,57 @@
 # syntax=docker/dockerfile:1@sha256:4edf897a3ffa55b89f906fc8cc78afdb3f1834cc9c7083565e611a8a7d5fe99e
-# The loader module $libdir/ppbl, built from the Rust workspace (loader/ on
-# ring/) against the PostgreSQL 18 and libpgbulkload of the T1 image, then
-# installed into a copy of that image for parallel/run.sh and the parity runs.
-FROM ppbl-t1:0 AS builder
-RUN ulimit -v 4194304; apt-get update && apt-get install -y --no-install-recommends \
-    curl ca-certificates clang libclang-dev \
+# Build the Rust loader for PostgreSQL 19.
+ARG PPBL_BASE_IMAGE=postgres:19.0-bookworm
+FROM ${PPBL_BASE_IMAGE} AS builder_system
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl ca-certificates clang libclang-dev postgresql-server-dev-19 \
     && rm -rf /var/lib/apt/lists/*
+FROM builder_system AS builder_toolchain
 ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo PATH=/usr/local/cargo/bin:$PATH
 # rust-toolchain.toml at / names the toolchain of every cargo below
 COPY rust-toolchain.toml docker/rustup.sh /
-RUN ulimit -v 4194304; sh -e /rustup.sh
-# pgrx's pg_sys bindings and our libpgbulkload bindings come from this server's headers
-ENV PGRX_PG_CONFIG_PATH=/usr/lib/postgresql/18/bin/pg_config
+RUN sh -e /rustup.sh
+# pgrx generates PostgreSQL bindings from this server's headers.
+ENV PGRX_PG_CONFIG_PATH=/usr/lib/postgresql/19/bin/pg_config
+ENV CARGO_BUILD_JOBS=1
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY ring ./ring
 COPY loader ./loader
 COPY parity ./parity
 COPY parallel/integrity.sh ./parallel/integrity.sh
-RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/build/target \
-    ulimit -v 4194304; rustc -V && cargo -V && \
-    cargo fmt -p ppbl-ring -p ppbl --check && \
-    cargo clippy --release --locked -p ppbl-ring -p ppbl --all-targets --features probe -- -D warnings && \
-    cargo build --release --locked -p ppbl -p ppbl-ring --features ppbl/probe && \
-    cargo test --release --locked -p ppbl-ring -p ppbl --features ppbl/probe && \
-    mkdir -p /out && cp target/release/libppbl.so /out/ppbl.so && cp target/release/ppbl /out/ppbl
-# the seek.zst inputs are made in the container (bench/prepare.sh, loader/tests/*.sql)
+FROM builder_toolchain AS builder_deps
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    ulimit -v 4194304; cargo install seekzstdsep --version 0.9.0 --locked --root /out/seekzstdsep
+    cargo fetch --locked
+FROM builder_deps AS builder_lint
+RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,id=ppbl-050-pg19-target,target=/build/target \
+    rustc -V && cargo -V && \
+    cargo fmt -p ppbl-ring -p ppbl --check && \
+    cargo clippy --release --locked -p ppbl-ring -p ppbl --all-targets --no-default-features --features ppbl/pg19,ppbl/probe -- -D warnings
+FROM builder_lint AS builder_build
+RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,id=ppbl-050-pg19-target,target=/build/target \
+    cargo build --release --locked -p ppbl -p ppbl-ring --no-default-features --features ppbl/pg19,ppbl/probe && \
+    mkdir -p /out && cp target/release/libppbl.so /out/ppbl.so && cp target/release/ppbl /out/ppbl
+FROM builder_build AS builder_test
+RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,id=ppbl-050-pg19-target,target=/build/target \
+    cargo test --release --locked -p ppbl-ring -p ppbl --no-default-features --features ppbl/pg19,ppbl/probe
+# the seek.zst inputs are made in the container (bench/prepare.sh, loader/tests/*.sql)
+FROM builder_test AS builder_seek
+RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,id=ppbl-050-seek-target,target=/build/seek-target \
+    CARGO_TARGET_DIR=/build/seek-target cargo install seekzstdsep --version 0.9.0 --locked --root /out/seekzstdsep
 
-FROM ppbl-t1:0
+FROM builder_seek AS builder
+
+FROM ${PPBL_BASE_IMAGE} AS final
 # gdb stops the loader at a chosen point for the crash matrix (parallel/crash.sh)
-RUN ulimit -v 4194304; apt-get update && apt-get install -y --no-install-recommends gdb zstd \
+RUN apt-get update && apt-get install -y --no-install-recommends gdb zstd \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=builder /out/ppbl.so /usr/lib/postgresql/18/lib/ppbl.so
-COPY loader/ppbl.control loader/ppbl--0.8.0.sql /usr/share/postgresql/18/extension/
+COPY --from=builder /out/ppbl.so /usr/lib/postgresql/19/lib/ppbl.so
+COPY loader/ppbl.control loader/ppbl--0.11.0.sql /usr/share/postgresql/19/extension/
 # the recovery before a crashed cluster starts: ppbl -r (ring/src/recovery.rs)
 COPY --from=builder /out/ppbl /usr/local/bin/ppbl
 COPY --from=builder /out/seekzstdsep/bin/seekzstdsep /usr/local/bin/seekzstdsep
 COPY loader/tests/*.sql /opt/ppbl/loader/tests/
+COPY loader/tests/stdin_copyin.sh /opt/ppbl/loader/tests/
 COPY loader/bench/*.sql /opt/ppbl/loader/bench/
 # the bench, gate and parity scripts, so no host directory is bind-mounted
 # and the compose files run against a remote docker context as they are

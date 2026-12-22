@@ -102,6 +102,18 @@ logged=$(grep -c 'LOG:  temporary file: path "/tmp/ppbl-run-dir-error/' "$destin
 "${compose[@]}" logs --no-color --since "$probe_started" db > "$destination/probe/db.log" 2>&1 || true
 pinned=$(grep -oE 'ppbl load: pinned to CPU [0-9]+' "$destination/probe/db.log" | sort | uniq -c | awk '$1 != 4 {bad=1} END {print NR (bad ? " uneven" : "")}')
 [[ $pinned == 5 ]] || { echo "probe: pinned CPUs: $pinned (expected 5 CPUs, each four times)"; exit 1; }
+# Independent, untimed contracts for Rust paths and legacy-compatible behavior.
+for fixture in buffered_append duplicate_format filter_subtransaction \
+    queue_schema_contract special_mp_contract special_binary_mp_error function_toast_contract; do
+    "${compose[@]}" exec -T -u postgres db timeout 120s psql -X -v ON_ERROR_STOP=1 \
+        -v loader=ppbl.load -d postgres \
+        -f "/opt/ppbl/loader/tests/${fixture}.sql" > "$destination/probe/${fixture}.log" 2>&1
+    cat "$destination/probe/${fixture}.log"
+done
+"${compose[@]}" exec -T -u postgres db timeout 120s bash \
+    /opt/ppbl/loader/tests/stdin_copyin.sh -U postgres -d postgres \
+    > "$destination/probe/stdin_copyin.log" 2>&1
+cat "$destination/probe/stdin_copyin.log"
 "${compose[@]}" exec -T -u postgres db psql -X -v ON_ERROR_STOP=1 -d postgres -c \
     "COPY (SELECT i, repeat(md5(i::text), 300) FROM generate_series(1, 1000) i) TO '/bench-data/temp-toast.csv' WITH (FORMAT csv);"
 "${compose[@]}" exec -T -u postgres db seekzstdsep convert --frame-size 1048576 /bench-data/temp-toast.csv

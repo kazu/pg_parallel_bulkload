@@ -1,13 +1,10 @@
 //! The postgres binary's side of the loader, in a test executable.
 //!
-//! In a server, ppbl.so and libpgbulkload.so take PostgreSQL's functions and
-//! variables from the postgres binary they are loaded into.  Here the loader
-//! is linked as a library and libpgbulkload.so is loaded as it is, and this
-//! module defines every one of those symbols in the test executable, so a test
-//! calls the loader as PostgreSQL calls the .so.  Every symbol must be
-//! defined: the linker wants the ones the loader's Rust code reaches, and
-//! libpgbulkload.so is linked with BIND_NOW, so all of its own are resolved
-//! when it is loaded.
+//! In a server, ppbl.so takes PostgreSQL's functions and variables from the
+//! postgres binary it is loaded into. Here the loader is loaded with dlopen,
+//! and this module defines the PostgreSQL symbols in the test executable, so
+//! a test calls the loader as PostgreSQL calls the .so. All symbols reached
+//! by the loader must be defined before dlopen resolves them.
 //!
 //! The functions a test runs do what PostgreSQL does, as far as the test
 //! needs it (one submodule per PostgreSQL source file or area).  The others
@@ -32,8 +29,10 @@ pub mod mq;
 pub mod numbers;
 pub mod page;
 pub mod parallel;
+pub mod queue_symbols;
 pub mod rel;
 pub mod smgr;
+pub mod special_symbols;
 pub mod steps;
 pub mod text;
 pub mod texts;
@@ -81,6 +80,28 @@ fn missing(name: &str) -> ! {
     std::process::abort()
 }
 
+// libpq.h defines pq_flush() as PqCommMethods->flush(), not as a linkable
+// function. The first two fields are identical in PostgreSQL 18.
+#[repr(C)]
+pub struct MockPQcommMethods {
+    comm_reset: unsafe extern "C" fn(),
+    flush: unsafe extern "C" fn() -> std::ffi::c_int,
+}
+
+unsafe extern "C" fn mock_pq_comm_reset() {}
+
+unsafe extern "C" fn mock_pq_flush() -> std::ffi::c_int {
+    0
+}
+
+static MOCK_PQ_COMM_METHODS: MockPQcommMethods = MockPQcommMethods {
+    comm_reset: mock_pq_comm_reset,
+    flush: mock_pq_flush,
+};
+
+#[no_mangle]
+pub static mut PqCommMethods: *const MockPQcommMethods = &MOCK_PQ_COMM_METHODS;
+
 variables!(
     BufferBlocks,
     CurrentMemoryContext,
@@ -98,7 +119,6 @@ variables!(
     ParallelWorkerNumber,
     pg_enc2name_tbl,
     PG_exception_stack,
-    PqCommMethods,
     SnapshotAnyData,
     TTSOpsHeapTuple,
     wal_level,

@@ -105,6 +105,20 @@ impl LoadStatusFile {
         }
     }
 
+    /// The new local DIRECT writer retries unlink after a caught ERROR even
+    /// when the first attempt already took ownership of the descriptor.
+    pub fn unlink_retry(&self) {
+        if let Some(fd) = self.fd.take() {
+            let _ = fd.close();
+        }
+        let cpath = CString::new(self.path.as_str()).expect("no NUL in the path");
+        if let Err(errno) = fd::unlink(&cpath) {
+            if errno != libc::ENOENT {
+                error::raise_file(errno, "could not unlink load status file");
+            }
+        }
+    }
+
     /// The file's unlink for a thread other than the backend's, without
     /// fd.c: the fd stays open for `unlink`, which then closes it and finds
     /// the file gone, or meets again what this unlink met and raises it.

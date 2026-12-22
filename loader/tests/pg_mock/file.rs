@@ -123,6 +123,19 @@ pub unsafe extern "C-unwind" fn BasicOpenFilePerm(
     }
 }
 
+/// fd.c's transient descriptor, backed by a real file for parser tests.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn OpenTransientFile(name: *const c_char, flags: c_int) -> c_int {
+    // SAFETY: PostgreSQL supplies a NUL-terminated path.
+    unsafe { libc::open(name, flags | libc::O_CLOEXEC, 0o600) }
+}
+
+#[no_mangle]
+pub extern "C-unwind" fn CloseTransientFile(fd: c_int) -> c_int {
+    // SAFETY: a descriptor returned by OpenTransientFile.
+    unsafe { libc::close(fd) }
+}
+
 #[no_mangle]
 pub extern "C-unwind" fn pg_fsync(fd: c_int) -> c_int {
     // SAFETY: plain call.

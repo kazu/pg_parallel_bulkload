@@ -1,6 +1,6 @@
 *
-!LICENSE
 !Makefile
+!LICENSE
 !Cargo.toml
 !Cargo.lock
 !rust-toolchain.toml
@@ -14,7 +14,3 @@
 !loader/**
 !ring/
 !ring/**
-!vendor/
-!vendor/pg_bulkload/
-!vendor/pg_bulkload/**
-vendor/pg_bulkload/.git

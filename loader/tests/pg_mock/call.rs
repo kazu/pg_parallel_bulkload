@@ -23,17 +23,6 @@ fn symbol(handle: *mut c_void, name: &CStr) -> *mut c_void {
     p
 }
 
-/// `pg_config --pkglibdir`, through the pg_config the build script used.
-fn pkglibdir() -> PathBuf {
-    let pg_config = std::env::var("PGRX_PG_CONFIG_PATH").unwrap_or_else(|_| "pg_config".into());
-    let out = std::process::Command::new(&pg_config)
-        .arg("--pkglibdir")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{pg_config} --pkglibdir failed");
-    PathBuf::from(String::from_utf8(out.stdout).unwrap().trim())
-}
-
 /// The newest modification time of the files under `dir`.
 fn newest(dir: &std::path::Path) -> std::time::SystemTime {
     std::fs::read_dir(dir)
@@ -71,8 +60,7 @@ fn built_ppbl() -> PathBuf {
 }
 
 /// load_external_function's dlopen of `$libdir/ppbl`: the ppbl.so cargo built,
-/// in a directory of its own next to libpgbulkload.so, as `$libdir` holds them
-/// (ppbl.so finds it through its rpath, `$ORIGIN`); then the magic block and
+/// copied into a temporary `$libdir`; then the magic block and
 /// `pg_finfo_ppbl_load`, as PostgreSQL checks them.
 fn load_ppbl() -> V1 {
     let built = built_ppbl();
@@ -80,11 +68,6 @@ fn load_ppbl() -> V1 {
     let _ = std::fs::remove_dir_all(&libdir);
     std::fs::create_dir_all(&libdir).unwrap();
     std::fs::copy(&built, libdir.join("ppbl.so")).unwrap();
-    std::os::unix::fs::symlink(
-        pkglibdir().join("libpgbulkload.so"),
-        libdir.join("libpgbulkload.so"),
-    )
-    .unwrap();
     let path = CString::new(libdir.join("ppbl.so").to_str().unwrap()).unwrap();
     // SAFETY: plain calls; dfmgr.c's flags.
     let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
@@ -229,19 +212,8 @@ pub extern "C-unwind" fn superuser() -> bool {
     true
 }
 
-/// The ERROR `pg_rusage_init` raises.
-pub const RUN_BULK_LOAD_BEGUN: &str = "pg_mock: pg_bulkload's RunBulkLoad begun";
-
-/// pg_rusage.c's pg_rusage_init, the first call of pg_bulkload's RunBulkLoad
-/// (lib/bulkload.c) after its result type, which ppbl does not call: no test
-/// goes on into RunBulkLoad, so the load stops here with an ERROR.
-#[no_mangle]
-pub extern "C-unwind" fn pg_rusage_init() -> ! {
-    super::elog::throw(
-        pgrx::PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
-        RUN_BULK_LOAD_BEGUN.into(),
-    )
-}
+/// The test FUNCTION source stops at name resolution after writer setup.
+pub const FUNCTION_SOURCE_BEGUN: &str = "pg_mock: FUNCTION source opened";
 
 #[no_mangle]
 pub unsafe extern "C-unwind" fn untransformRelOptions(options: Datum) -> *mut pg_sys::List {

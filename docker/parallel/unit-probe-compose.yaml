@@ -1,0 +1,8 @@
+services:
+  db:
+    image: ${PPBL_UNIT_IMAGE:?set a dedicated unit-probe image tag}
+    build:
+      target: unit_probe
+      args:
+        PPBL_BASE_IMAGE: ${PPBL_BASE_IMAGE:-ppbl-050-base:pg18.6-c0a29463}
+        PPBL_UNIT_TOOLS_IMAGE: ${PPBL_UNIT_TOOLS_IMAGE:-ppbl-050-oracle-195:final17-20261221}
