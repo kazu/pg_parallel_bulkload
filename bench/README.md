@@ -1,4 +1,43 @@
-# T1 ベースライン計測
+# ロード性能を測る
+
+ロード時間と CPU 使用量を Docker Compose 内で測ります。README に載せた PostgreSQL 19.0 の結果は下の表で確認できます。手元で方式やコア数を変えて測る場合は[計測スクリプト](#現行の計測入口)を使います。
+
+## PostgreSQL 19 の測定方法
+
+[README の PostgreSQL 19.0 のコア数別の結果](../README.ja.md)は、次の条件で測ったロード時間です。
+
+1. Docker Compose で PostgreSQL 19.0 を起動し、データチェックサムを有効にして `wal_level=minimal`、コンテナのメモリ上限を38 GiBに設定しました。各試行で B-tree 索引6本を持つ空のテーブルを用意し、入力ファイルのページキャッシュを測定前に外しました。
+2. 同じ9,559,859行を使い、ppbl には seekable Zstandard 形式、`COPY` には平文 CSV を渡しました。圧縮済み入力を展開し、平文入力と全バイトが一致することを確認しました。
+3. ppbl は割当物理コア数、読み込みワーカー数、マージワーカー数をそろえ、1・2・4・8・16で各3回測りました。`COPY` は16物理コアを割り当て、1文でロードする試行を3回測りました。計測区間は SQL の実行開始から終了までです。
+4. ロード後に全行と6本の索引を検査しました。CPU の平均稼働コア数は、SQL 実行中にコンテナが消費した CPU 時間を同じ区間の経過時間で割って求めました。
+
+| ローダー | 割当物理コア | 3回のロード時間（秒） | 中央値（秒） |
+| --- | ---: | --- | ---: |
+| ppbl `DIRECT` | 1 | 42.999 / 41.067 / 40.708 | 41.067 |
+| ppbl `DIRECT` | 2 | 21.553 / 21.628 / 21.380 | 21.553 |
+| ppbl `DIRECT` | 4 | 12.247 / 12.269 / 12.253 | 12.253 |
+| ppbl `DIRECT` | 8 | 7.430 / 7.407 / 7.413 | 7.413 |
+| ppbl `DIRECT` | 16 | 4.633 / 4.599 / 4.615 | 4.615 |
+| `COPY` | 16 | 484.170 / 530.084 / 601.363 | 530.084 |
+
+### 16物理コアの追加計測
+
+コア数別の計測とは別の日に、同じ PostgreSQL 19.0、入力、列定義、メモリ上限で、各方式に16物理コアを割り当てて測りました。追加比較では、この日に測った ppbl の3回の中央値を基準に倍率を求めました。各試行でロード後の行数と全行から求めた照合値が先の測定と一致することを確認し、主キーを含む6本の B-tree 索引を `amcheck` で検査して `CHECKPOINT` を実行しました。
+
+[`pg_fastload` v1.0.0](https://github.com/yuansong/pg_fastload/releases/tag/v1.0.0) は PostgreSQL 19.0 用にソースからビルドし、CSV のロードと再起動後の整合性を確認しました。比較では `DIRECT` と `PARALLEL=ON` を指定し、`NOT NULL` 制約により直列に切り替わることを各試行のログで確認しました。ppbl は事前圧縮済み入力、`pg_fastload` と `COPY` は同じデータの平文 CSV を使いました。
+
+| ロード方式 | 3回のロード時間（秒） | 中央値（秒） |
+| --- | --- | ---: |
+| ppbl `DIRECT` | 6.930 / 6.104 / 5.350 | 6.104 |
+| `pg_fastload` `DIRECT`（直列に切替） | 27.819 / 28.090 / 26.381 | 27.819 |
+| `COPY FROM` 後に索引6本を構築 | 41.734 / 41.098 / 40.220 | 41.098 |
+
+ppbl と `pg_fastload` は、索引6本を持つ空の表にロードしました。`COPY` は索引なしの空の表にロードしてから主キーと5本の索引を作ります。計測にはロードと索引構築の両方を含め、3方式とも同じ列と索引を備えた表で終了します。
+
+| 工程 | 時間の中央値（秒） | 平均稼働コア数の中央値 |
+| --- | ---: | ---: |
+| `COPY FROM` | 20.687 | 0.71 |
+| 主キーと索引5本の構築 | 20.411 | 1.41 |
 
 ## 現行の計測入口
 
@@ -28,37 +67,37 @@
 
 ## PostgreSQL 18 基準の手順
 
-CPU数別の比較は `nu bench/scale.nu` で実行する。Docker Compose、GNU time、timeoutが必要。T1の生成器・入力・ケース本体を使い、細い表・TOAST・多数の索引を1/2/4/8/16 CPUで各3回比較する。`PARITY_LOADER`はコンテナ内の候補CLIの絶対パスで、デフォルトは元のpg_bulkload。並列度のフラグは`PARITY_WORKERS_FLAG`で指定する。実CPU上限とローダ設定、倍率、劣化なし判定を`tmp/t2-results/bench/scale-<UTC日時>/`に保存する。詳細は[同等性検証の使い方](../parity/README.md)。
+CPU数別の比較は `nu bench/scale.nu` で実行する。Docker Compose、GNU time、timeoutが必要。付属のデータ生成器と計測ケースを使い、細い表・大きな列値を別領域へ置く表（TOAST）・多数の索引を持つ表を1/2/4/8/16 CPUで各3回比較する。`PARITY_LOADER`はコンテナ内の候補CLIの絶対パスで、デフォルトは元のpg_bulkload。並列度のフラグは`PARITY_WORKERS_FLAG`で指定する。実CPU上限とローダ設定、倍率、劣化なし判定を`tmp/t2-results/bench/scale-<UTC日時>/`に保存する。詳細は[同等性検証の使い方](../parity/README.md)。
 
 未変更の pg_bulkload `798e0f2131b798b7a2ed28cf44a38620bd0cac28` を PostgreSQL 18 の専用 Docker Compose 環境で計測する。ホストの PostgreSQL は使わない。
 
-PG18 Rust ppbl と同じ PG18 の pg_bulkload を比較する `parallel/scale.nu` と `parallel/merge-scale.nu` は、`940ca5ff` から作った両 CLI 入りの image を指定する。`docker/parallel/legacy-pg18-nu-compose.yaml` は元 image に固定版 Nu、現行 `.nu` 入口、無計時の `bench/prepare.sh` を重ねる。他の PG18 セットアップ用 `.sh` は元 image のまま保持する。事前に `docker/parallel/Dockerfile` の `bench_nu_download` stage を `ppbl-bench-nu-runtime:0.118.0` として用意する。次の設定は Nu で計測し、scale の parity bind mount を省いて image 内の入口を使う。
+PG18 向けの ppbl と pg_bulkload を比較するには、両方をインストールした PG18 の計測用イメージが必要です。`docker/parallel/legacy-pg18-nu-compose.yaml` はそのイメージに固定版 Nushell、現行の `.nu` スクリプト、無計時の `bench/prepare.sh` を重ねます。事前に `docker/parallel/Dockerfile` の `bench_nu_download` ステージを `ppbl-bench-nu-runtime:0.118.0` としてビルドします。次の設定はイメージ内のスクリプトを使います。
 
 PG19 製品 image に upstream pg_bulkload は含まれない。PG18 の両ローダ比較と整合性確認にはこの専用 Compose を使う。
 
 ```nu
-$env.PPBL_PG18_IMAGE = '<940ca5ff から作った PG18 Rust/pg_bulkload image>'
+$env.PPBL_PG18_IMAGE = '<ppbl と pg_bulkload を含む PG18 計測用イメージ>'
 $env.PARITY_COMPOSE = 'docker/parallel/legacy-pg18-nu-compose.yaml'
 $env.PARITY_SCALE_COMPOSE = ''
-$env.PARITY_PROJECT = 'ppbl-050-pg18-scale'
+$env.PARITY_PROJECT = 'ppbl-pg18-scale'
 nu parallel/scale.nu
-$env.PARITY_PROJECT = 'ppbl-050-pg18-merge'
+$env.PARITY_PROJECT = 'ppbl-pg18-merge'
 nu parallel/merge-scale.nu 16 16 0 1 2 4 8
-$env.PARITY_PROJECT = 'ppbl-050-pg18-integrity'
+$env.PARITY_PROJECT = 'ppbl-pg18-integrity'
 $env.PARITY_RESULTS = 'tmp/t4-results/pg18-integrity'
 nu parallel/integrity.nu
 $env.PPBL_GATE_COMPOSE = 'docker/parallel/legacy-pg18-nu-compose.yaml'
-$env.PPBL_GATE_PROJECT = 'ppbl-050-pg18-gate'
+$env.PPBL_GATE_PROJECT = 'ppbl-pg18-gate'
 nu parallel/run.nu
 ```
 
 `parallel/integrity.nu` は `PARITY_COMPOSE`・`PARITY_PROJECT`・`PARITY_RESULTS` を使う。`parallel/run.nu` と、その中から既定で呼ぶ `parallel/whole_load.nu` は `PPBL_GATE_COMPOSE`・`PPBL_GATE_PROJECT` を共有する。機能ゲートだけを実行する場合は `RUN_BENCH=0` を設定する。
 
-索引ソート比較は旧 PG18 worktree を source context に指定する。現行の `docker/parallel/sort-bench.Dockerfile` が PG18 用補助をビルドし、専用 image `ppbl-sort-compare:pg18-nu` を作る。最初に直列、続いて8 backendを測る。旧 source のテスト補助に必要な Clippy の field lint だけを許可している。
+索引ソート比較では、対応する PG18 のソースを `../ppbl-pg18` に用意します。`docker/parallel/sort-bench.Dockerfile` が計測用イメージ `ppbl-sort-compare:pg18-nu` を作ります。最初に直列、続いて8バックエンドの並列構成を測ります。
 
 ```nu
-nu parallel/sort-compare-run.nu --pg18-context ../050-rust-pg18
-nu parallel/sort-compare-run.nu --parallel --pg18-context ../050-rust-pg18
+nu parallel/sort-compare-run.nu --pg18-context ../ppbl-pg18
+nu parallel/sort-compare-run.nu --parallel --pg18-context ../ppbl-pg18
 ```
 
 ```sh
@@ -92,12 +131,11 @@ nu bench/run.nu
 
 同じDBで実装を選び直す必要がある場合は、コンテナ内の準備コマンドを `PARITY_PREPARE_LOADER` で指定できる。各計測の前に `baseline` または `candidate` を1引数として呼び、成功した後だけローダを計測する。設定時には `PPBL_LIBRARY_PREPARED=1` をローダへ渡し、版の選択を計測中に繰り返さない。未指定時の計測手順は変えない。
 
-T3の二つの共有ライブラリを比較する設定は、`vendor/pg_bulkload/libpgbulkload.md` の比較用イメージに記載する。元の実装との同等性・整合性は別の検証で判定し、この時間比較だけで成功としない。
+元の実装との同等性と整合性は[同等性検証](../parity/README.md)で確認する。
 
 ## seek.zst 入力経路の区間計測
 
-`bench/seekzstd.nu` は既存の `tmp/task008-final/run.sh` にあった計測項目を引き継ぐ。
-`bench/case.nu` の indexes・DIRECT・空表ケースを呼ぶ。非圧縮256 MiB・1 GiB・4 GiB、
+`bench/seekzstd.nu` は `bench/case.nu` の索引あり・DIRECT・空表のケースを実行する。非圧縮256 MiB・1 GiB・4 GiB、
 固定シード20261016、1 MiB目標フレーム、6索引、EXTENT_BLOCKS=128、メモリ38 GiB、
 CPU集合0–15と1/2/4/8/16 CPUのquotaを維持する。8コアを先に測り、16は参考値。
 旧新各3回、pg_bulkload plain/FIFOは各サイズで各1回だけ測る。
@@ -110,10 +148,10 @@ CPU集合0–15と1/2/4/8/16 CPUのquotaを維持する。8コアを先に測り
 
 区間計測は別の簡略ローダを作らず、同じ実ロードの入力経路だけに時計を加える。
 `input-profile.nu` は旧新ソースのコピーだけを計測用に加工する。通常版のソースとseekzstdsep自体は変更しない。
-旧実装のソースは、全体ベンチで使用した `tmp/seekzstdsep-whole-before`。
+旧実装を比較するには、比較したい PG18 のソースを `../ppbl-pg18-before` に用意する。
 
 ```sh
-nu bench/input-profile.nu tmp/seekzstdsep-whole-before tmp/input-profile-old old
+nu bench/input-profile.nu ../ppbl-pg18-before tmp/input-profile-old old
 nu bench/input-profile.nu . tmp/input-profile-new new
 # 既存の通常ベンチが完了してからビルド・計測する。
 docker compose -f docker/bench/input-profile-compose.yaml build old new
@@ -189,17 +227,15 @@ CPU使用率は各区間のコンテナcgroup CPU時間差分を同じ経過時�
 小さい入力では初期化費用が大きく、後段のソート・索引構築も含まないため、
 全体ロードの性能倍率とは区別する。
 
-入力経路の旧新は同じ PG18 `940ca5ff` の source を使い、adapter だけを切り替える。準備とビルドは次のとおり。`ppbl-t1:0` は事前に用意する。
+同じ PostgreSQL 18 環境で入力経路を比較する。旧実装と直接読み込み版のソースをそれぞれ `../ppbl-pg18-old` と `../ppbl-pg18-new` に用意し、`ppbl-t1:0` を事前にビルドする。
 
 ```nu
-git worktree add --detach tmp/input-path-src-old d03109bcad0821bd7661d5de443248f558827e4c
-git worktree add --detach tmp/input-path-src-new d7bae3e3d9c969646c92f8cacd487862ce0d1e03
-nu bench/input-path-prepare.nu tmp/input-path-src-old tmp/input-path-old old
-nu bench/input-path-prepare.nu tmp/input-path-src-new tmp/input-path-new new
+nu bench/input-path-prepare.nu ../ppbl-pg18-old tmp/input-path-old old
+nu bench/input-path-prepare.nu ../ppbl-pg18-new tmp/input-path-new new
 docker compose -f docker/bench/input-path-compose.yaml build old new
 ```
 
-旧版は末尾レコード数を読む `read_record_count` が残る `d03109bc`、新版は seekzstdsep の reader を処理ワーカーが直接使う `d7bae3e3`。両方とも PG18 と `ppbl-t1:0` を使う。準備スクリプトは旧 Dockerfile に固定版 Nu と `/bench` を加える。`940ca5ff` や PG19 の現行ツリーへ一方の adapter だけを載せると当時の API と実装が一致しない。入力経路の区間計測 `input-profile.nu` は別の歴史的計測として保持する。製品ソースや外部ライブラリは変更しない。
+旧側のソースには末尾からレコード数を読む `read_record_count` が必要で、新側では処理ワーカーが seekzstdsep の reader を直接使う。準備スクリプトは各ソースのコピーに、対応する計測コードと固定版 Nushell を加える。
 
 `input-path-part-summary.csv`には後半の4区間を記録する。BENCH_COMBINED=falseが既定で、
 ③読み込みと④フィールド分割をフレーム単位で個別に計測する。比較元も同じ計測器でビルドする。

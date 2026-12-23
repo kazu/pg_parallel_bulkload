@@ -1,40 +1,21 @@
 # pg_parallel_bulkload
 
-`pg_parallel_bulkload`（ppbl）v0.11.0 は、PostgreSQL 19 向けの並列バルクローダーです。
+`pg_parallel_bulkload`（ppbl）は、PostgreSQL 向けの並列バルクローダーです。
 
-PostgreSQL 19 用のパッケージには ppbl が含まれ、上流の pg_bulkload を別途導入する必要はありません。
+ppbl は [`pg_bulkload`][pg_bulkload] の入力形式やロードオプションとの互換性を保ちます。`DIRECT` ロードでは、読み込み、行の変換、テーブルへの書き込み、B-tree 索引の構築を複数の CPU コアで分担します。
 
-ppbl は [`pg_bulkload`][pg_bulkload] の `DIRECT` ロードを拡張し、データの読み込み、行の変換、テーブルへの書き込み、B-tree 索引の構築を複数の CPU コアで分担します。
+PostgreSQL 19.0 で16物理コアを使い、ppbl は **956万行のロードと B-tree 索引6本の構築を4.615秒**で完了しました。入力は圧縮前の CSV で約8 GiB です。同じデータをロードした **1コアの ppbl（41.067秒）の約8.9倍**の速度でした。
 
-## PostgreSQL 19.0 での実測
+ppbl と `COPY` にそれぞれ16物理コアを割り当てると、ppbl のロード速度は **索引ありの `COPY`（530.084秒）の約115倍**でした。ppbl は事前圧縮した入力、`COPY` は同じデータの平文 CSV を読みました。時間はいずれも3回の中央値です。
 
-evo-x2 で、同じ9,559,859行（平文CSVで約8 GiB）を、B-tree索引6本を持つ空のテーブルへロードしました。PostgreSQL 19.0と開発版`479108bf`を使用し、データチェックサムを有効にして`wal_level=minimal`に設定しました。ppblの`DIRECT`ロードにはseekable Zstandard入力を使い、読み込み・マージのワーカー数をそれぞれ割り当てた物理コア数に合わせました。COPYには平文CSVを使い、16物理コアを割り当てて1文でロードしました。
+追加の16コア計測では、ppbl の中央値は6.104秒でした。同じ計測での ppbl の速度は、[`pg_fastload`][pg_fastload] v1.0.0（`NOT NULL` 制約ありで直列に切り替え）の **約4.6倍**、**`COPY` 後に索引を作る場合の約6.7倍**でした。
 
-| ローダー | 割当物理コア | ロード時間の中央値 | 平均稼働コア数の中央値 |
-| --- | ---: | ---: | ---: |
-| ppbl `DIRECT` | 1 | 41.067秒 | 0.96 |
-| ppbl `DIRECT` | 2 | 21.553秒 | 1.86 |
-| ppbl `DIRECT` | 4 | 12.253秒 | 3.47 |
-| ppbl `DIRECT` | 8 | 7.413秒 | 6.65 |
-| ppbl `DIRECT` | 16 | 4.615秒 | 11.46 |
-| COPY | 16 | 530.084秒 | 0.60 |
+![コア数別の測定では、16コアの ppbl が毎秒207万行、索引あり COPY が1.8万行。16コアの追加計測では、ppbl が157万行、pg_fastload が34万行、COPY 後に索引を作る場合が23万行。](docs/benchmark-throughput-pg19.png)
 
-各条件を3回測定しました。ロード時間はSQL呼び出しの経過時間で、入力の前処理とロード後の検証を含みません。平均稼働コア数は各試行のcgroup CPU使用秒数をその試行の経過秒数で割った値です。全試行で行データと6本の索引を検証しました。COPYの3試行は484.170～601.363秒でした。この条件では、16コアのppblの中央値はCOPYの中央値の約115分の1です。
-
-## PostgreSQL 18.6 の過去の比較
-
-以下の結果と図は PostgreSQL 18 世代（v0.8.0）の測定で、上の PostgreSQL 19.0 の実測とは別のものです。物理16コアの環境では、ppbl は956万行（約8 GiB）のロードとB-tree索引6本の構築を **4.05秒** で完了しました。ロード速度は1コア時の **10.2倍** です。
-
-同じ16コアで比べると、ppbl のロード速度は `pg_bulkload PARALLEL` の **5.9倍**、`pg_fastload`（`NOT NULL` あり）の **6.7倍**でした。
-
-`COPY` 後に索引を作る場合の **15倍**、索引ありの `COPY` の **142倍**でした。
-
-![8 GiBのCSVを1・2・4・8・16コアでロードしたときの速度。pg_parallel_bulkloadは16コアで毎秒236万行に達します。](docs/benchmark-throughput-11.png)
-
-*ロード時間から算出した速度。ppblは事前圧縮済み入力を使用。`pg_fastload` は ▲ `NOT NULL` あり（直列）、○ なしは2コアから並列。*
+*左はコア数別の計測、右は別日に実施した16コアの追加計測。速度は各3回の所要時間の中央値から算出し、倍率は同じ日の結果で比較。ppbl は事前圧縮済み入力、`pg_fastload` と `COPY` は平文 CSV を使用。*
 
 <details>
-<summary>PostgreSQL 18.6 の測定条件と結果</summary>
+<summary>測定条件と結果</summary>
 
 | 測定データの条件 | 値 |
 | --- | ---: |
@@ -44,30 +25,47 @@ evo-x2 で、同じ9,559,859行（平文CSVで約8 GiB）を、B-tree索引6本�
 | テーブルの列数 | 12 |
 | B-tree索引数 | 6本（主キーを含む） |
 
-| ロード方式 | CPUの使用上限（コア相当） | 中央値（秒） | 100万行/秒 | 索引ありCOPY比 |
+| ロード方式 | 割当物理コア数 | 中央値（秒） | 100万行/秒 | 索引ありCOPY比 | 平均稼働コア数の中央値 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `COPY FROM`（索引あり） | 16 | 530.084 | 0.018 | 1.0× | 0.60 |
+| ppbl `DIRECT` | 1 | 41.067 | 0.233 | 12.9× | 0.96 |
+| ppbl `DIRECT` | 2 | 21.553 | 0.444 | 24.6× | 1.86 |
+| ppbl `DIRECT` | 4 | 12.253 | 0.780 | 43.3× | 3.47 |
+| ppbl `DIRECT` | 8 | 7.413 | 1.290 | 71.5× | 6.65 |
+| ppbl `DIRECT` | 16 | 4.615 | 2.072 | 114.9× | 11.46 |
+
+AMD Ryzen AI Max+ 395 で各方式を3回測定し、索引構築を含む所要時間の中央値を示しています。速度と倍率は丸める前の測定値から求めました。入力の前処理とロード後の検証は計測区間の外です。
+
+PostgreSQL 19.0 のデータチェックサムを有効にし、`wal_level=minimal` に設定しました。ppbl は v0.11.0 の公開前ビルドを使いました。ロード処理のソースは公開版と同じです。入力には途中から展開できる seekable Zstandard 形式を使い、読み込みとマージのワーカー数を割当物理コア数に合わせました。`COPY` は16物理コアを割り当てて1文で実行しました。
+
+平均稼働コア数はコンテナの CPU 使用時間を経過時間で割った値です。1.0 は計測中に1コアを使い続けた場合に相当します。全試行で行データと6本の索引を検証しました。`COPY` の3試行は484.170～601.363秒でした。
+
+追加計測では、同じデータと表を使い、各方式に16物理コアを割り当てて3回ずつ測りました。下表の倍率は、この追加計測の ppbl を基準にしています。
+
+| ロード方式 | 中央値（秒） | 100万行/秒 | ppbl の速度 ÷ 各方式の速度 | 平均稼働コア数の中央値 |
 | --- | ---: | ---: | ---: | ---: |
-| COPY FROM（索引あり） | 16 | 576.32 | 0.017 | 1.0× |
-| COPY FROM ＋ CREATE INDEX | 16 | 60.69 | 0.158 | 9.5× |
-| [pg_bulkload] DIRECT | 16 | 40.20 | 0.238 | 14.3× |
-| [pg_bulkload] PARALLEL | 16 | 23.69 | 0.404 | 24.3× |
-| [pg_fastload] v1.0.0（直列へ切替） | 16 | 27.11 | 0.353 | 21.3× |
-| pg_parallel_bulkload | 1 | 41.17 | 0.232 | 14.0× |
-| pg_parallel_bulkload | 2 | 23.09 | 0.414 | 25.0× |
-| pg_parallel_bulkload | 4 | 12.98 | 0.737 | 44.4× |
-| pg_parallel_bulkload | 8 | 6.66 | 1.435 | 86.5× |
-| pg_parallel_bulkload | 16 | 4.05 | 2.362 | 142.4× |
+| ppbl `DIRECT` | 6.104 | 1.566 | 1.0× | 9.42 |
+| [`pg_fastload`][pg_fastload] v1.0.0（直列へ切替） | 27.819 | 0.344 | 4.6× | 0.72 |
+| `COPY FROM` 後に索引6本を構築 | 41.098 | 0.233 | 6.7× | 1.06 |
 
-AMD Ryzen AI Max+ 395 で各方式を3回測定し、索引構築を含む所要時間の中央値を示しています。
-
-[過去のベンチマーク手順](bench/README.md)
+[測定方法と各試行の結果](bench/README.md#postgresql-19-の測定方法) · [Docker で使える計測スクリプト](bench/README.md#現行の計測入口)
 
 </details>
 
 `FUNCTION`・`TUPLE`・`BUFFERED` を含む入出力モードに対応します。各モードの条件は[利用ガイド](docs/usage.ja.md)を参照してください。
 
-## PostgreSQL 19 に v0.11.0 をインストールする
+## インストール
 
-対象サーバーの `pg_config` を PATH に置き、[ビルド依存](docs/usage.ja.md#ソースからインストールする)を用意します。Bash、Zsh、Nushell で同じコマンドが使えます。
+サーバーの PostgreSQL に合うリリースを選びます。
+
+| PostgreSQL | ppbl のリリース |
+| --- | --- |
+| 19 | [v0.11.0](https://github.com/kazu/pg_parallel_bulkload/releases/tag/v0.11.0) |
+| 18 | [v0.8.0](https://github.com/kazu/pg_parallel_bulkload/releases/tag/v0.8.0) |
+
+Debian 12（amd64）では、リリースから `.deb` をダウンロードします。保存したディレクトリで、ファイル名に `./` を付けて `sudo apt install` に渡します。
+
+現行版をソースからビルドする場合は、対象サーバーの `pg_config` を PATH に置き、[ビルド依存](docs/usage.ja.md#ソースからインストールする)を用意します。Bash、Zsh、Nushell で同じコマンドが使えます。
 
 ```sh
 make
@@ -78,7 +76,19 @@ Debian パッケージは `make deb` で生成できます。[Debian パッケ�
 
 ## 最初の CSV をロードする
 
-ヘッダーのない `rows.csv` に `1,alpha` と `2,beta` を1行ずつ書き、seekable Zstandard に変換します。seekzstdsep を導入済みなら2番目のコマンドから実行します。
+ヘッダーのない2行の `rows.csv` を作ります。Bash と Zsh では次のコマンドを使います。
+
+```sh
+printf '1,alpha\n2,beta\n' > rows.csv
+```
+
+Nushell では次のように作成します。
+
+```nu
+"1,alpha\n2,beta\n" | save rows.csv
+```
+
+[`seekzstdsep`][seekzstdsep] で seekable Zstandard に変換します。導入済みなら2番目のコマンドから実行します。
 
 ```sh
 cargo install seekzstdsep --version 0.9.0 --locked
@@ -105,7 +115,7 @@ SELECT * FROM import_rows ORDER BY id;
 
 ## ドキュメント
 
-- [インストールの詳細、オプション、複数ファイル入力](docs/usage.ja.md)
+- [詳しいインストール手順、対応するロード方式、複数ファイルの読み込み](docs/usage.ja.md)
 - [Docker Composeでの起動・回帰試験・ベンチ](docs/docker.ja.md)
 
 ## 構成
@@ -118,7 +128,8 @@ SELECT * FROM import_rows ORDER BY id;
 ## ソースを読む起点
 
 - [ppbl_load](loader/src/lib.rs) がSQLからの入口です。[load.rs](loader/src/load.rs) がロード、ワーカーの調整、マージの進行を担当します。
-- B-tree索引は、サンプリング・ソート、runの書き出し・マージ、ページ構築、部分木の連結の順に作ります。[サンプリング](loader/src/sample.rs) · [run](loader/src/runs.rs) · [マージ](loader/src/merge.rs) · [ページ構築](loader/src/btbuild.rs) · [部分木の連結](loader/src/link.rs)
+- B-tree索引は、キーのサンプリングとソート、ソート済みキー列の書き出しとマージ、ページ構築、部分木の連結の順に作ります。[サンプリング](loader/src/sample.rs) · [ソート済みキー列](loader/src/runs.rs) · [マージ](loader/src/merge.rs) · [ページ構築](loader/src/btbuild.rs) · [部分木の連結](loader/src/link.rs)
 
 [pg_bulkload]: https://github.com/ossc-db/pg_bulkload
 [pg_fastload]: https://github.com/yuansong/pg_fastload
+[seekzstdsep]: https://github.com/kazu/seekzstdsep
