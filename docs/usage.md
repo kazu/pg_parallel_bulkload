@@ -28,7 +28,7 @@ Install Docker, Docker Compose, Git, and GNU Make and run `make deb` from the re
 
 ```sh
 cd target/deb
-sudo apt install ./postgresql-19-pg-parallel-bulkload_0.11.0-1_amd64.deb
+sudo apt install ./postgresql-19-ppbl_0.11.0-2_amd64.deb
 ```
 
 The package includes ppbl and depends on `postgresql-19`. Create the extension in the target database after installing the package.

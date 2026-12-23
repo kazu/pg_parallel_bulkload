@@ -28,7 +28,7 @@ Docker、Docker Compose、Git、GNU Make を用意し、リポジトリのルー
 
 ```sh
 cd target/deb
-sudo apt install ./postgresql-19-pg-parallel-bulkload_0.11.0-1_amd64.deb
+sudo apt install ./postgresql-19-ppbl_0.11.0-2_amd64.deb
 ```
 
 パッケージには ppbl が入り、`postgresql-19` に依存します。インストール後、対象データベースで拡張を作成します。
