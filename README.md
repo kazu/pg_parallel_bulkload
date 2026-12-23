@@ -10,9 +10,9 @@ We allocated 16 physical cores to ppbl and to `COPY`. ppbl delivered **about 115
 
 In the additional 16-core runs, ppbl took 6.104 seconds at the median. It delivered **about 4.6× the throughput of [`pg_fastload`][pg_fastload] v1.0.0** with `NOT NULL` constraints, which triggered serial fallback, and **about 6.7× the throughput of `COPY` followed by index construction**.
 
-![In the core-scaling tests, ppbl loads 2.07 million rows per second on 16 cores and indexed COPY loads 18,000. In the separate 16-core runs, ppbl loads 1.57 million, pg_fastload 344,000, and COPY followed by index construction 233,000 rows per second.](docs/benchmark-throughput-pg19.png)
+![PostgreSQL 19.0 load throughput. ppbl rises from 230,000 rows per second on one core to 2.07 million on 16 cores, 115 times the throughput of indexed COPY. In a separate 16-core test, ppbl reaches 1.57 million rows per second, 4.6 times pg_fastload and 6.7 times COPY followed by index construction.](docs/benchmark-throughput-pg19.png)
 
-*The left panel shows the core-scaling tests. The right panel shows the additional 16-core tests run on a separate day. Throughput uses the median of three runs, with speedups calculated from results measured on the same day. ppbl used precompressed input. `pg_fastload` and `COPY` used plain CSV.*
+*The solid line shows ppbl’s core-scaling runs. The blue diamond marks the separate 16-core ppbl rerun used to compare `pg_fastload` and `COPY` followed by index construction. Throughput uses the median of three runs, with speedups calculated from results measured on the same day. ppbl used precompressed input. `pg_fastload` and `COPY` used plain CSV.*
 
 <details>
 <summary>Benchmark conditions and results</summary>

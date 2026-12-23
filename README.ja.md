@@ -10,9 +10,9 @@ ppbl と `COPY` にそれぞれ16物理コアを割り当てると、ppbl のロ
 
 追加の16コア計測では、ppbl の中央値は6.104秒でした。同じ計測での ppbl の速度は、[`pg_fastload`][pg_fastload] v1.0.0（`NOT NULL` 制約ありで直列に切り替え）の **約4.6倍**、**`COPY` 後に索引を作る場合の約6.7倍**でした。
 
-![コア数別の測定では、16コアの ppbl が毎秒207万行、索引あり COPY が1.8万行。16コアの追加計測では、ppbl が157万行、pg_fastload が34万行、COPY 後に索引を作る場合が23万行。](docs/benchmark-throughput-pg19.png)
+![PG19.0 のロード速度。ppbl は1コアの毎秒23万行から16コアの207万行に伸び、索引ありの COPY の115倍。別日の16コア計測では毎秒157万行で、pg_fastload の4.6倍、COPY 後に索引を作る方式の6.7倍。](docs/benchmark-throughput-pg19.png)
 
-*左はコア数別の計測、右は別日に実施した16コアの追加計測。速度は各3回の所要時間の中央値から算出し、倍率は同じ日の結果で比較。ppbl は事前圧縮済み入力、`pg_fastload` と `COPY` は平文 CSV を使用。*
+*実線は ppbl のコア数別の計測。16コアの青いひし形は、別日に `pg_fastload` と `COPY` 後の索引構築を比較した際の ppbl。速度は各3回の所要時間の中央値から算出し、倍率は同じ日の結果で比較。ppbl は事前圧縮済み入力、`pg_fastload` と `COPY` は平文 CSV を使用。*
 
 <details>
 <summary>測定条件と結果</summary>
